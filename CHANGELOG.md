@@ -23,6 +23,9 @@ supported WS >= 1000, contradicted WS < 1) must be re-derived; about 5 concordan
 - **Uninformative gHets** (only "other" fragments) are no longer averaged into WS (2.x gave them 4.8).
 - `--legacy-scoring` keeps the 2.x model (for comparison), in its numerically stable form.
 
+- **Mutation burden** (`--burden`): LiRA-style rate per composite coverage with a power map on sampled autosomal blocks,
+  the error-plus-true-rate fit and a pooled rate; per-variant composite coverage in the TXT output.
+
 ### Bugs fixed
 - **Underflow:** with many concordant trans observations all likelihoods underflowed to 0 and WS became 0
   (e.g. ~100 clean reads in trans: 0 instead of ~18 900). Scores now use log-sum-exp; the binomial coefficient, which

@@ -93,6 +93,19 @@ class TestScoring(unittest.TestCase):
         self.assertAlmostEqual(walker.ws_legacy(0, 0), 10 * math.log10(3), places=6)
         self.assertAlmostEqual(walker.ws_legacy(666, 74), 6.0, places=1)
 
+    def test_fit_recovers_true_rate(self):
+        cs = list(range(2, 13))
+        pw = [1e7] * len(cs)
+        m = [p * (5e-6 * 0.5 ** (c - 2) + 1e-6) for c, p in zip(cs, pw)]
+        T, K, p, _ = walker.fit_error_plus_true(cs, m, pw)
+        self.assertAlmostEqual(T / 1e-6, 1.0, places=2)
+        self.assertAlmostEqual(p, 0.5, places=2)
+
+    def test_rate_interval(self):
+        r, lo, hi = walker.rate_interval(10, 1e6)
+        self.assertTrue(lo < r < hi)
+        self.assertAlmostEqual(r, 10.5 / (1e6 + 1))
+
     def test_bins_cover_every_position_once(self):
         bins = walker.make_bins(['1'], {'1': 12000}, 5000)
         self.assertEqual(bins[0], ('1', 1, 5000))
@@ -145,6 +158,9 @@ class TestFixtures(unittest.TestCase):
                         'ghets_linked', 'ghets_in_window'):
                 if key in e:
                     self.assertEqual(int(r[key]), e[key], '%s %s' % (name, key))
+            if 'composite_c' in e:
+                want = 'NA' if e['composite_c'] is None else str(e['composite_c'])
+                self.assertEqual(r['composite_c'], want, '%s composite_c' % name)
             if e.get('scored') is False:
                 self.assertEqual(r['WS'], 'NA', name)
 
@@ -226,7 +242,8 @@ class TestFixtures(unittest.TestCase):
         self.assertTrue(0 <= w <= 1)
         # context of S1 from the reference, pyrimidine convention
         txt = read_txt(prefix + '.walker.txt')
-        seq = ''.join(l.strip() for l in open(os.path.join(self.fx, 'ref.fa')) if not l.startswith('>'))
+        with open(os.path.join(self.fx, 'ref.fa')) as f:
+            seq = ''.join(line.strip() for line in f if not line.startswith('>'))
         for name in ('S1', 'S3', 'S10'):
             r = self.row(txt, name)
             pos0 = int(r['pos']) - 1
@@ -238,6 +255,45 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(self.row(txt, 'S13')['candidate'], 'no')
         self.assertEqual(walker.sbs96_context.__name__, 'sbs96_context')
         self.assertEqual(len(walker.SBS96), 96)
+
+    def test_burden(self):
+        prefix = self.run_walker('burden', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
+                                 '--burden-min-c', '3', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
+        qc = read_qc(prefix + '.walker.qc.tsv')
+        self.assertEqual(int(qc['burden_blocks']), 6)
+        self.assertEqual(int(qc['burden_autosomal_bp']), 100_000)
+        self.assertGreater(float(qc['burden_powered_fraction']), 0)
+        # discordance-free candidate SNVs with c >= 2: S1, S2, S4, S5, S6, S12
+        self.assertEqual(int(qc['burden_variants_with_composite_c']), 6)
+        self.assertGreater(float(qc['burden_snvs_pooled']), 0)
+        with open(prefix + '.walker.burden.txt') as f:
+            rows = [line.split('\t') for line in f.read().splitlines()[1:]]
+        self.assertEqual(sum(int(r[2]) for r in rows), 6)
+        self.assertGreater(sum(int(r[3]) for r in rows), 0)
+        # identical with one thread (deterministic block sampling)
+        single = self.run_walker('burden1', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
+                                 '--burden-min-c', '3', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'),
+                                 threads=1)
+        with open(prefix + '.walker.burden.txt') as a, open(single + '.walker.burden.txt') as b:
+            self.assertEqual(a.read(), b.read())
+
+    def test_power_map_exact(self):
+        """Block around S1: 12 fragments (6 per haplotype), read 1 at 2445 + i covers the gHet at 0-based 2540."""
+        cfg = {'cell_bams': {'CELL': [os.path.join(self.fx, 'cell.bam')]}, 'cells': ['CELL'], 'ghet_sample': None,
+               'germline': os.path.join(self.fx, 'germline.vcf.gz'), 'somatic': os.path.join(self.fx, 'somatic.vcf.gz'),
+               'phased_vcfs': [], 'reference': None, 'max_insert': 1000, 'min_bq': 20, 'min_mapq': 20,
+               'include_improper_pairs': False, 'burden_max_c': 30}
+        walker.worker_init(cfg)
+        start0, end0 = 2400, 2700
+        hist = walker.burden_block(('1', start0, end0))['CELL']
+        want = {}
+        for hap in (0, 1):
+            starts = [2445 + i for i in range(12) if i % 2 == hap]
+            for x in range(start0, end0):
+                c = sum(1 for s1 in starts if s1 <= x < s1 + 100)
+                if c and x != 2540:
+                    want[c] = want.get(c, 0) + 1
+        self.assertEqual(dict(hist), want)
 
     def test_phased_vcf(self):
         prefix = self.run_walker('phased', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
@@ -252,6 +308,7 @@ class TestFixtures(unittest.TestCase):
     @unittest.skipUnless(HAVE_MPL, 'matplotlib not installed')
     def test_pdf(self):
         prefix = self.run_walker('pdf', '--reference', os.path.join(self.fx, 'ref.fa'), '--profile-min-variants', '1',
+                                 '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
                                  formats=('vcf', 'pdf'))
         self.assertGreater(os.path.getsize(prefix + '.walker.qc.pdf'), 10_000)
 

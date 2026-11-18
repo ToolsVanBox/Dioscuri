@@ -37,6 +37,29 @@ mapping problems). ε = (minor + 0.5) / (fragments + 1), bounded by `--epsilon-m
 `--epsilon-min-pairs` usable pairs Walker falls back to `--epsilon-fixed`. Every score is also computed with
 `--epsilon-fixed` so that the QC report can show the effect of the per-cell value.
 
+## Mutation burden (`--burden`)
+
+A rate estimate after LiRA (Bohrson et al. 2019, Methods: power estimation, aggregate power, rate calculation):
+
+- **Composite coverage** of a candidate SNV without any discordant fragment: the maximum over its gHets of the
+  fragments carrying the ALT allele with the mutated haplotype's gHet allele (`composite_c` in the TXT output).
+  M_c = number of such candidate SNVs (FILTER PASS, autosomes, het in the cell) with composite coverage c.
+- **Power map** on `--burden-blocks` random autosomal blocks of `--burden-block-size` bp (fixed seed): for every position
+  and haplotype, the number of fragments of that haplotype covering the position (BQ >= `--min-bq`) and a gHet within
+  `--max-insert`, maximised over gHets. Haplotypes across gHets come from `--phased-vcf` when given (LiRA used SHAPEIT
+  for the same purpose); otherwise each gHet's REF allele is taken as haplotype 0, exact where a position links to one
+  gHet. P_c = the count of position-haplotypes with value c, scaled to the autosomes.
+- **Adjustment** for true variants lost to a noise-discordant fragment: P_c x (1 - d_c), d_c = 1 - (1 - ε)^(2c) (LiRA
+  measured d_c on gHet pairs; here it follows from the per-cell ε, which is itself measured on gHet pairs). LiRA's bulk
+  term is not used (germline filtering is SMuRF's job).
+- **Rate** per c: Jeffreys (M_c + 1/2) / (P_c + 1) with a 95% interval; Poisson ML fit of LiRA's
+  rate(c) = K p^(c-2) + T (decaying error component plus true rate T), and a pooled rate over c >= `--burden-min-c`.
+  Burden = rate x 2 x autosomal bp (autosomal SNVs per diploid genome).
+
+The estimate covers the candidate SNVs that reach Walker: losses upstream (joint-calling QUAL, GQ, VAF, minimum ALT
+reads) are not included, so it is a lower bound unless corrected with a separate sensitivity estimate (e.g. germline-het
+sensitivity). Outputs: QC TSV `burden_*` metrics, `<prefix>.walker.burden.txt` (`-f txt`), QC page 7 (`-f pdf`).
+
 ## Usage
 
 ```
@@ -62,6 +85,9 @@ Contig names must be the same in all inputs (Walker warns when somatic contigs a
 | `--profile-min-fragments` | 3 | informative fragments needed to call a variant "contradicted" in the profiles |
 | `--profile-min-variants` | 20 | supported and contradicted SNVs needed to estimate the artefact share of the unscored candidates |
 | `--qc-ws-low` / `--qc-ws-high` | 1 / 15 | class boundaries in the QC report |
+| `--burden` | off | LiRA-style rate / burden estimate (see above) |
+| `--burden-blocks` / `--burden-block-size` | 300 / 100000 | sampled autosomal blocks for the power map |
+| `--burden-min-c` / `--burden-max-c` | 5 / 30 | pooled-rate threshold / composite-coverage cap |
 | `--bin-size` | 1e7 | parallel work unit |
 
 Profiles use candidate SNVs only: FILTER PASS (or empty) and, if present, the cell's FORMAT/FT PASS (in PTATO the

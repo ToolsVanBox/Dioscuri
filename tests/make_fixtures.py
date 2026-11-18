@@ -143,13 +143,13 @@ class Builder:
     def build(self):
         # S1, S2, S3
         self.same_read_snv('S1', 2501, mut_hap=1, frags=12, extra_hom_ghet=True, n_cis=12, n_trans=0, fragments=12,
-                           ghets_linked=1)
-        self.same_read_snv('S2', 7501, mut_hap=0, frags=12, n_cis=0, n_trans=12, fragments=12)
-        self.same_read_snv('S3', 12501, mut_hap=1, frags=12, artefact=True, n_cis=9, n_trans=3)
+                           ghets_linked=1, composite_c=6)
+        self.same_read_snv('S2', 7501, mut_hap=0, frags=12, n_cis=0, n_trans=12, fragments=12, composite_c=6)
+        self.same_read_snv('S3', 12501, mut_hap=1, frags=12, artefact=True, n_cis=9, n_trans=3, composite_c=None)
 
         # S4: mate-only linkage
         pos0, _, alt = self.snv(17501, 'S4', n_cis=10, n_trans=0, fragments=10, mate_only_fragments=10,
-                                same_read_fragments=0)
+                                same_read_fragments=0, composite_c=5)
         g = self.ghet(pos0 + 400, alt_hap=1)
         for i in range(10):
             hap = i % 2
@@ -159,7 +159,7 @@ class Builder:
             self.fragment(pos0 - 55 + (i % 40), pos0 + 320 + (i % 40), subs)
 
         # S5: overlapping mates
-        pos0, _, alt = self.snv(22501, 'S5', n_cis=8, n_trans=0, fragments=8)
+        pos0, _, alt = self.snv(22501, 'S5', n_cis=8, n_trans=0, fragments=8, composite_c=4)
         g = self.ghet(pos0 + 30, alt_hap=1)
         for i in range(8):
             hap = i % 2
@@ -170,7 +170,7 @@ class Builder:
             self.fragment(s1, s1 + 20, subs)
 
         # S6: supplementary alignments with discordant alleles
-        self.same_read_snv('S6', 27501, mut_hap=1, frags=6, supp=3, n_cis=6, n_trans=0, fragments=6)
+        self.same_read_snv('S6', 27501, mut_hap=1, frags=6, supp=3, n_cis=6, n_trans=0, fragments=6, composite_c=3)
 
         # S7: insertion
         pos1 = 32501
