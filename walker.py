@@ -1,495 +1,1282 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
+"""
+Walker: linked-read evidence for somatic variants in single-cell (PTA) WGS.
 
-# Import modules
-import vcf as pyvcf
-import pysam
+For every somatic candidate that is heterozygous in a cell, Walker collects the read pairs (fragments) that cover the
+candidate and a nearby germline heterozygous SNV (gHet) that is heterozygous in the cell. A true somatic mutation lies
+on one haplotype, so its ALT allele occurs with one gHet allele only and its REF allele with the other ("concordant").
+Amplification artefacts that arise after the first copies appear with both gHet alleles ("discordant"), as in LiRA
+(Bohrson et al., Nat Genet 2019).
+
+Per gHet the fragments are counted as cis (gHet REF + somatic REF, or gHet ALT + somatic ALT), trans (the other two
+combinations) or other (third allele, conflicting mates). Three models are compared with equal priors:
+    M_cis   : trans fragments occur at the background rate epsilon
+    M_trans : cis fragments occur at the background rate epsilon
+    M_fp    : cis and trans equally likely (somatic allele independent of the haplotype)
+The per-gHet score is the phred-scaled posterior probability that the candidate is NOT explained by M_fp; the Walker
+score (WS) of the candidate is the mean over the informative gHets.
+
+epsilon is estimated per cell from pairs of gHets linked by the same fragments: in a diploid region only two of the
+four allele combinations should occur, so the minor combination rate is the empirical background discordance of the
+cell (amplification and sequencing errors at either site, chimeric fragments, mismapping).
+
+See README.md for the options, outputs and the differences to Walker 2.x (CHANGELOG.md).
+"""
+
 import argparse
-import multiprocessing as mp
-import queue
-import time
-import sys
+import bisect
 import collections
-import subprocess
-import os
-import glob
 import math
-from math import log10
-import pandas as pd
-from pathlib import Path
-from statistics import mean
-import matplotlib
-matplotlib.use('pdf')
-import matplotlib.pyplot as plt
-import numpy as np
-import re
-from sklearn.mixture import GaussianMixture
-from matplotlib.backends.backend_pdf import PdfPages
-import warnings
-import configparser
+import multiprocessing as mp
+import os
+import statistics
+import sys
 
-# Get version from git
-__version__ = 'v2.2.0'
+import pysam
 
-binsize = 10000000
-base_phred_quality = 0
-mapq = 0
-read_length = 150
+__version__ = '3.0.0'
 
-# Set arguments
-parser = argparse.ArgumentParser()
-parser = argparse.ArgumentParser(description='Put here a description.')
-parser.add_argument('-g', '--germline', type=str, help='Input germline indexed vcf.gz file', required=True)
-parser.add_argument('-s', '--somatic', type=str, help='Input somatic SMuRF_filtered indexed vcf.gz file', required=True)
-parser.add_argument('-b', '--bam', action='append', nargs="*", type=str, help='Input bam file', required=True)
-parser.add_argument('-o', '--output', type=str, help='Output prefix')
-parser.add_argument('-f', '--format', action='append', nargs="*", type=str, choices=['vcf','bed','txt'], help='Output format', required=False)
-parser.add_argument('-t', '--threads', type=int, help='Number of threads',default=8, required=False)
-parser.add_argument('-v', '--version', action='version', version=__version__)
-args = parser.parse_args()
+# ---------------------------------------------------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------------------------------------------------
+CIGAR_MATCH = (0, 7, 8)     # M, =, X
+CIGAR_INS = 1
+CIGAR_DEL = 2
+CIGAR_REFSKIP = 3
+CIGAR_SOFTCLIP = 4
+CIGAR_HARDCLIP = 5
 
-# Flatten input list of bam files
-args.bam = [x for l in args.bam for x in l]
-args.format = [x for l in args.format for x in l]
+# Somatic allele classes (lower case) and gHet allele classes (upper case)
+S_REF, S_ALT, S_OTHER = 'r', 'a', 'o'
+G_REF, G_ALT, G_OTHER = 'R', 'A', 'O'
 
-# Read the vcf, fix and add fields to the header
-somatic_vcf_reader = pyvcf.Reader(filename=args.somatic, encoding='utf-8')
-somatic_vcf_name = args.output
-# somatic_vcf_name = os.path.basename(args.somatic)
-# somatic_vcf_name = somatic_vcf_name.replace(".vcf.gz","")
-somatic_samples = somatic_vcf_reader.samples
-germline_vcf_reader = pyvcf.Reader(filename=args.germline, encoding='utf-8')
+# Walker 2.x scoring (used with --legacy-scoring): probability of a "trans" observation under M_cis, M_fp, M_trans
+LEGACY_PROBS = (1e-3, 0.5, 0.9)
 
-# Create tmp directory if it does not exists
-try:
-    os.stat('./walker_tmp')
-except:
-    os.mkdir('./walker_tmp')
+MAX_POS = 2 ** 31 - 1
 
-# Define global variables
-bam_sample_names = collections.defaultdict(dict)
-done_list = []
-def main():
-    global somatic_vcf_reader, contig_list
-    somatic_vcf_reader = fix_vcf_header(somatic_vcf_reader)
-    somatic_vcf_reader = add_vcf_header(somatic_vcf_reader)
+# Worker state (set by worker_init in every process)
+CFG = None
+STATE = None
 
 
-    # Create contig bins
-    contig_list = create_bins(somatic_vcf_reader)
+# ---------------------------------------------------------------------------------------------------------------------
+# Arguments
+# ---------------------------------------------------------------------------------------------------------------------
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        prog='walker.py',
+        description='Walker %s: linked-read (read and mate-pair) phasing of somatic variants with germline '
+                    'heterozygous SNVs; scores how well each variant is explained by a mutation on one haplotype.'
+                    % __version__)
+    io = p.add_argument_group('input / output')
+    io.add_argument('-g', '--germline', required=True, help='Germline VCF (bgzipped, indexed) with the gHets')
+    io.add_argument('-s', '--somatic', required=True, help='Somatic candidate VCF (bgzipped, indexed)')
+    io.add_argument('-b', '--bam', action='append', nargs='*', required=True,
+                    help='BAM file(s); the read-group SM tag links a BAM to a VCF sample (repeatable)')
+    io.add_argument('-o', '--output', required=True, help='Output prefix')
+    io.add_argument('-f', '--format', action='append', nargs='*', choices=['vcf', 'bed', 'txt', 'pdf'],
+                    help='Output formats (repeatable; default vcf). <prefix>.walker.qc.tsv is always written; '
+                         'pdf = <prefix>.walker.qc.pdf')
+    io.add_argument('-t', '--threads', type=int, default=8, help='Worker processes (default 8)')
+    io.add_argument('--sample', action='append', default=None,
+                    help='Score only this sample (repeatable). Default: every VCF sample with a BAM')
+    io.add_argument('--ghet-sample', default=None,
+                    help='Sample whose genotype defines the gHets (default: the scored cell itself)')
+    io.add_argument('--phased-vcf', action='append', default=None,
+                    help='Optional phased VCF(s) (e.g. SHAPEIT output) for the QC comparison of read-based and '
+                         'statistical phase; not used for scoring (repeatable, e.g. one per chromosome)')
+    io.add_argument('--bin-size', type=int, default=10_000_000, help='Bin size for parallel processing (default 1e7)')
 
-    # Create an input queue with the contigs and an empty output queue
-    q = mp.Queue()
-    q_out = mp.Queue()
-    for contig in contig_list:
-        q.put(contig)
+    rd = p.add_argument_group('read selection')
+    rd.add_argument('--min-mapq', type=int, default=20, help='Minimum mapping quality (default 20; 2.x: 0)')
+    rd.add_argument('--min-bq', type=int, default=20,
+                    help='Minimum base quality at the somatic and gHet position (default 20; 2.x: 0)')
+    rd.add_argument('--max-insert', type=int, default=1000,
+                    help='Window (bp) around a site in which mates and gHets are searched (default 1000)')
+    rd.add_argument('--no-mate-linkage', action='store_true',
+                    help='Only link a variant and a gHet on the same read (Walker 2.x behaviour)')
+    rd.add_argument('--include-improper-pairs', action='store_true',
+                    help='Also use reads that are not in a proper pair (Walker 2.x behaviour)')
 
-    # Create number of processes to parse the vcf file
-    processes = [mp.Process(target=parse_chr_vcf, args=(q, q_out, somatic_vcf_reader, germline_vcf_reader, args.bam)) for x in range(int(args.threads))]
+    sc = p.add_argument_group('scoring')
+    sc.add_argument('--epsilon', default='auto',
+                    help="Background discordance: 'auto' (estimated per cell from gHet pairs; default) or a number")
+    sc.add_argument('--epsilon-fixed', type=float, default=1e-3,
+                    help='Fixed epsilon used as fallback and as the comparison in the QC report (default 0.001)')
+    sc.add_argument('--epsilon-min', type=float, default=1e-4, help='Lower bound of the estimated epsilon')
+    sc.add_argument('--epsilon-max', type=float, default=0.2, help='Upper bound of the estimated epsilon')
+    sc.add_argument('--epsilon-stride', type=int, default=10,
+                    help='Use every n-th gHet as the left member of gHet pairs for the epsilon estimate (default 10)')
+    sc.add_argument('--epsilon-min-fragments', type=int, default=4,
+                    help='Minimum fragments linking a gHet pair to use the pair (default 4)')
+    sc.add_argument('--epsilon-min-pairs', type=int, default=100,
+                    help='Minimum usable gHet pairs; fewer -> fall back to --epsilon-fixed (default 100)')
+    sc.add_argument('--epsilon-max-pair-discordance', type=float, default=0.3,
+                    help='Pairs with a higher minor-combination fraction are treated as genotype/copy-number errors '
+                         'and excluded from the estimate (default 0.3)')
+    sc.add_argument('--legacy-scoring', action='store_true',
+                    help='Walker 2.x scoring: base qualities as counts, asymmetric probabilities (1e-3/0.5/0.9), '
+                         'uninformative gHets included in the mean (numerically stable version)')
 
-    for p in processes:
-        p.start()
-    liveprocs = list(processes)
-    while liveprocs:
-        time.sleep(5)
+    qc = p.add_argument_group('QC report')
+    qc.add_argument('--qc-ws-low', type=float, default=1.0,
+                    help='WS below this = "contradicted" in the QC report (default 1)')
+    qc.add_argument('--qc-ws-high', type=float, default=15.0,
+                    help='WS at or above this = "supported" in the QC report (default 15, about 5 concordant '
+                         'fragments without discordance)')
+    p.add_argument('-v', '--version', action='version', version='v' + __version__)
+
+    args = p.parse_args(argv)
+    args.bam = [x for group in args.bam for x in group]
+    args.format = sorted({x for group in (args.format or [['vcf']]) for x in group})
+    if args.epsilon != 'auto':
         try:
-            while 1:
-                done = q_out.get(block=False, timeout=1)
-                done_list.append(done)
-        except queue.Empty:
-            pass
-    # Give tasks a chance to put more data in
-        time.sleep(10)
-        if not q.empty():
+            args.epsilon = float(args.epsilon)
+        except ValueError:
+            p.error("--epsilon must be 'auto' or a number")
+        if not 0 < args.epsilon < 0.5:
+            p.error('--epsilon must be between 0 and 0.5')
+    if not 0 < args.epsilon_fixed < 0.5:
+        p.error('--epsilon-fixed must be between 0 and 0.5')
+    if args.threads < 1 or args.bin_size < 1 or args.epsilon_stride < 1:
+        p.error('--threads, --bin-size and --epsilon-stride must be positive')
+    return args
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Scoring
+# ---------------------------------------------------------------------------------------------------------------------
+def log10_sum_exp(values):
+    m = max(values)
+    return m + math.log10(sum(10.0 ** (v - m) for v in values))
+
+
+def phred_not_fp(lp_cis, lp_trans, lp_fp):
+    """Phred-scaled posterior probability (equal priors) that the data are not explained by M_fp."""
+    ws = -10.0 * (lp_fp - log10_sum_exp((lp_cis, lp_trans, lp_fp)))
+    return ws if ws > 0 else 0.0
+
+
+def ws_symmetric(n_cis, n_trans, eps):
+    """Walker 3 score of one gHet from fragment counts and the background discordance eps."""
+    l_err, l_ok, l_half = math.log10(eps), math.log10(1.0 - eps), math.log10(0.5)
+    lp_cis = n_trans * l_err + n_cis * l_ok
+    lp_trans = n_cis * l_err + n_trans * l_ok
+    lp_fp = (n_cis + n_trans) * l_half
+    return phred_not_fp(lp_cis, lp_trans, lp_fp)
+
+
+def ws_legacy(w_cis, w_trans):
+    """Walker 2.x score of one gHet (base-quality weights; the binomial coefficient cancels and is left out)."""
+    p_cis, p_fp, p_trans = LEGACY_PROBS
+    lp_cis = w_trans * math.log10(p_cis) + w_cis * math.log10(1 - p_cis)
+    lp_fp = w_trans * math.log10(p_fp) + w_cis * math.log10(1 - p_fp)
+    lp_trans = w_trans * math.log10(p_trans) + w_cis * math.log10(1 - p_trans)
+    return phred_not_fp(lp_cis, lp_trans, lp_fp)
+
+
+def wilson_interval(k, n, z=1.96):
+    if n == 0:
+        return (float('nan'), float('nan'))
+    phat = k / n
+    denom = 1 + z * z / n
+    centre = (phat + z * z / (2 * n)) / denom
+    half = z * math.sqrt(phat * (1 - phat) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Genotypes and alleles
+# ---------------------------------------------------------------------------------------------------------------------
+def is_het(gt):
+    if gt is None:
+        return False
+    alleles = [a for a in gt if a is not None]
+    return len(alleles) >= 2 and len(set(alleles)) > 1
+
+
+def read_ok(read, cfg):
+    if read.is_unmapped or read.is_secondary or read.is_supplementary or read.is_qcfail or read.is_duplicate:
+        return False
+    if read.mapping_quality < cfg['min_mapq']:
+        return False
+    if read.is_paired and not cfg['include_improper_pairs']:
+        if not read.is_proper_pair or read.mate_is_unmapped or read.reference_id != read.next_reference_id:
+            return False
+    return True
+
+
+class ReadView:
+    """A read with a lazily built reference->query position map."""
+    __slots__ = ('read', 'start', 'end', '_qmap')
+
+    def __init__(self, read):
+        self.read = read
+        self.start = read.reference_start
+        self.end = read.reference_end
+        self._qmap = None
+
+    def covers(self, pos0):
+        return self.start <= pos0 < self.end
+
+    def qpos(self, pos0):
+        if self._qmap is None:
+            self._qmap = {r: q for q, r in self.read.get_aligned_pairs(matches_only=True)}
+        return self._qmap.get(pos0)
+
+    def base(self, pos0, min_bq):
+        """(base, base quality) at a reference position, or None (not aligned there / low quality)."""
+        q = self.qpos(pos0)
+        seq = self.read.query_sequence
+        if q is None or seq is None:
+            return None
+        quals = self.read.query_qualities
+        bq = quals[q] if quals is not None else 0
+        if bq < min_bq:
+            return None
+        return seq[q], bq
+
+    def indel_after(self, pos0, min_bq):
+        """
+        (indel length, base quality) for the event directly after reference position pos0: >0 insertion, <0 deletion,
+        0 none; None when the read does not align pos0, the base quality is low, or the read ends / is clipped at pos0
+        (the event after pos0 cannot be seen).
+        """
+        rpos = self.start
+        qpos = 0
+        ops = self.read.cigartuples
+        quals = self.read.query_qualities
+        for i, (op, length) in enumerate(ops):
+            if op in CIGAR_MATCH:
+                if rpos <= pos0 < rpos + length:
+                    q = qpos + (pos0 - rpos)
+                    bq = quals[q] if quals is not None else 0
+                    if bq < min_bq:
+                        return None
+                    if pos0 < rpos + length - 1:
+                        return 0, bq
+                    if i + 1 >= len(ops):
+                        return None
+                    nop, nlen = ops[i + 1]
+                    if nop == CIGAR_INS:
+                        return nlen, bq
+                    if nop == CIGAR_DEL:
+                        return -nlen, bq
+                    if nop in (CIGAR_SOFTCLIP, CIGAR_HARDCLIP, CIGAR_REFSKIP):
+                        return None
+                    return 0, bq
+                rpos += length
+                qpos += length
+            elif op in (CIGAR_INS, CIGAR_SOFTCLIP):
+                qpos += length
+            elif op in (CIGAR_DEL, CIGAR_REFSKIP):
+                if rpos <= pos0 < rpos + length:
+                    return None
+                rpos += length
+        return None
+
+
+def combine(observations, other):
+    """Combine the observations of both mates of a fragment: one class if they agree, otherwise 'other'."""
+    classes = {c for c, _ in observations}
+    bq = max(q for _, q in observations)
+    if len(classes) == 1:
+        return observations[0][0], bq
+    return other, bq
+
+
+def somatic_class(view, var, min_bq):
+    if var['is_snv']:
+        b = view.base(var['pos0'], min_bq)
+        if b is None:
+            return None
+        base, bq = b
+        if base == var['ref']:
+            return S_REF, bq
+        if base == var['alt']:
+            return S_ALT, bq
+        return S_OTHER, bq
+    b = view.indel_after(var['pos0'], min_bq)
+    if b is None:
+        return None
+    length, bq = b
+    if length == 0:
+        return S_REF, bq
+    if length == var['indel_len']:
+        return S_ALT, bq
+    return S_OTHER, bq
+
+
+def ghet_class(view, ghet, min_bq):
+    b = view.base(ghet[0], min_bq)
+    if b is None:
+        return None
+    base, bq = b
+    if base == ghet[1]:
+        return G_REF, bq
+    if base == ghet[2]:
+        return G_ALT, bq
+    return G_OTHER, bq
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Worker setup and data access
+# ---------------------------------------------------------------------------------------------------------------------
+def worker_init(cfg):
+    global CFG, STATE
+    CFG = cfg
+    STATE = {
+        'bams': {cell: [pysam.AlignmentFile(path, 'rb') for path in paths] for cell, paths in cfg['cell_bams'].items()},
+        'germline': pysam.VariantFile(cfg['germline']),
+        'somatic': pysam.VariantFile(cfg['somatic']),
+        'phased': [pysam.VariantFile(path) for path in cfg['phased_vcfs']],
+    }
+
+
+def fetch_fragments(cell, chrom, start0, end0):
+    """Reads overlapping [start0, end0) that pass the filters, grouped by read name: {qname: [ReadView, ...]}."""
+    frags = collections.defaultdict(list)
+    for bam in STATE['bams'][cell]:
+        try:
+            it = bam.fetch(chrom, max(0, start0), max(1, end0))
+        except ValueError:
             continue
-        liveprocs = [p for p in liveprocs if p.is_alive()]
+        for read in it:
+            if read_ok(read, CFG):
+                frags[read.query_name].append(ReadView(read))
+    return frags
 
-    for p in processes:
-        p.join()
 
-def add_vcf_header( vcf_reader ):
-    """
-    Function to add a new field to the vcf header
-    Input: A vcf reader object
-    Return: The vcf reader object with new headers added
-    """
-    # Formats
-    vcf_reader.formats['WS'] = pyvcf.parser._Format('WS',None,'Float','Walker score')
+class GhetIndex:
+    """Germline het SNVs of one sample in a region: sorted positions (0-based) and (pos0, ref, alt) tuples."""
 
-    return(vcf_reader )
-
-def create_bins(vcf_reader):
-    """
-    Function to create bins.
-    Input: VCF reader
-    Output: list of bins
-    """
-    contig_list = []
-    for contig in vcf_reader.contigs:
-        contig_length = vcf_reader.contigs[contig][1]
-        bin_start = 1
-        bin_end = 1
-        while( bin_end < contig_length ):
-            bin_end = bin_start+binsize-1
-            if bin_end > contig_length:
-                bin_end = contig_length
-            if not contig.startswith("Un"):
-               contig_list.append(contig+"-"+str(bin_start)+"-"+str(bin_end))
-            bin_start = bin_end+1
-    return( contig_list )
-
-def parse_chr_vcf(q, q_out, somatic_contig_vcf_reader, germline_contig_vcf_reader, bams):
-    """
-    Function to parse the vcf per contig.
-    Write the new record to a vcf file.
-    Input: Queue object
-    Input: Queue out object
-    Input: VCF reader object
-    Input: List with the bam names
-    """
-    while True:
+    def __init__(self, sample, chrom, start0, end0):
+        self.pos = []
+        self.items = []
         try:
-            # Get contig one by one from the queue
-            contig = q.get(block=False,timeout=1)
-            contig_chr, contig_start, contig_end = contig.split("-")
-            contig_start = int(contig_start)
-            contig_end = int(contig_end)
-            if 'txt' in args.format:
-                contig_walker_txt_writer = open('./walker_tmp/{}.walker.txt'.format(contig),'w', encoding='utf-8')
-            if 'bed' in args.format:
-                contig_walker_bed_writer = open('./walker_tmp/{}.walker.bed'.format(contig),'w', encoding='utf-8')
-            if 'vcf' in args.format:
-                contig_walker_vcf_writer = pyvcf.Writer(open('./walker_tmp/{}.walker.vcf'.format(contig),'w', encoding='utf-8'), somatic_contig_vcf_reader)
-            try:
-                # Try to parse the specific contig from the vcf
-                somatic_contig_vcf_reader.fetch(contig_chr, contig_start, contig_end)
-            except:
-                # Skip contig if it is not present in the vcf file
-                q_out.put( contig )
+            it = STATE['germline'].fetch(chrom, max(0, start0), min(end0, MAX_POS))
+        except ValueError:
+            return
+        for rec in it:
+            if rec.alts is None or len(rec.alts) != 1 or len(rec.ref) != 1 or len(rec.alts[0]) != 1:
                 continue
+            if not is_het(rec.samples[sample]['GT']):
+                continue
+            pos0 = rec.pos - 1
+            if self.pos and pos0 == self.pos[-1]:
+                continue
+            self.pos.append(pos0)
+            self.items.append((pos0, rec.ref.upper(), rec.alts[0].upper()))
 
-            for record in somatic_contig_vcf_reader.fetch(contig_chr, contig_start, contig_end):
-                # if record.is_indel:
-                #     continue
-                sample_names = somatic_samples
-                for sample_name in sample_names:
-                    cis = {}
-                    trans = {}
-                    other = {}
-                    if sample_name == '' or sample_name not in somatic_samples:
-                        continue
-                    if record.genotype(sample_name).is_het:
-                        somatic_alignments = get_somatic_alignments( record, sample_name )
-                        # print( somatic_alignments )
-                        # if somatic_alignments == False:
-                        #     continue
-                        for somatic_alignment in somatic_alignments:
-                            somatic_base_info = somatic_alignment[0]
-                            somatic_align = somatic_alignment[1]
-                            gl_records = get_linked_gl_records( germline_contig_vcf_reader, sample_name, somatic_align.reference_name, somatic_align.reference_start, somatic_align.reference_end )
-                            gl_records.extend( get_linked_gl_records( germline_contig_vcf_reader, sample_name, somatic_align.next_reference_name, somatic_align.next_reference_start, somatic_align.next_reference_start+read_length) )
-                            if len(gl_records) > 0:
-                                for gl_record in gl_records:
-                                    linked_gl_base_info = get_linked_gl_base( gl_record, sample_name, somatic_align )
-                                    if linked_gl_base_info is None:
-                                        continue
-                                    gl_record_info = gl_record.CHROM+":"+str(gl_record.POS)
-                                    if gl_record_info not in cis:
-                                        cis[gl_record_info] = []
-                                    if gl_record_info not in trans:
-                                        trans[gl_record_info] = []
-                                    if gl_record_info not in other:
-                                        other[gl_record_info] = []
+    def between(self, lo, hi):
+        """gHets with lo <= pos0 < hi."""
+        return self.items[bisect.bisect_left(self.pos, lo):bisect.bisect_left(self.pos, hi)]
 
-                                    if record.is_indel:
-                                        # Deletion
-                                        if (linked_gl_base_info[2] == gl_record.REF and somatic_base_info[2] == 0 and len(record.REF) == 1):
-                                            cis[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        elif (linked_gl_base_info[2] == gl_record.ALT[0] and somatic_base_info[2] > 0 and len(record.ALT[0]) > 1):
-                                            cis[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        elif (linked_gl_base_info[2] == gl_record.REF and somatic_base_info[2] > 0 and len(record.ALT[0]) > 1):
-                                            trans[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        elif (linked_gl_base_info[2] == gl_record.ALT[0] and somatic_base_info[2] == len(record.REF) == 1):
-                                            trans[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        # Insertion
-                                        elif (linked_gl_base_info[2] == gl_record.REF and somatic_base_info[2] == 0 and len(record.REF) > 1):
-                                            cis[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        elif (linked_gl_base_info[2] == gl_record.ALT[0] and somatic_base_info[2] < 0 and len(record.ALT[0]) == 1):
-                                            cis[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        elif (linked_gl_base_info[2] == gl_record.REF and somatic_base_info[2] < 0 and len(record.ALT[0]) == 1):
-                                            trans[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        elif (linked_gl_base_info[2] == gl_record.ALT[0] and somatic_base_info[2] == len(record.REF) > 1):
-                                            trans[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        else:
-                                            other[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                    else:
-                                        if (linked_gl_base_info[2] == gl_record.REF and somatic_base_info[2] == record.REF):
-                                            cis[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        elif (linked_gl_base_info[2] == gl_record.ALT[0] and somatic_base_info[2] == record.ALT[0]):
-                                            cis[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        elif (linked_gl_base_info[2] == gl_record.REF and somatic_base_info[2] == record.ALT[0]):
-                                            trans[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        elif (linked_gl_base_info[2] == gl_record.ALT[0] and somatic_base_info[2] == record.REF):
-                                            trans[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                                        else:
-                                            other[gl_record_info].append((linked_gl_base_info[3],somatic_base_info[3]))
-                    scores = []
-                    for gl_info in cis:
-                        cis_qual = sum(map(sum,cis[gl_info]))
-                        trans_qual = sum(map(sum,trans[gl_info]))
-                        other_qual = sum(map(sum,other[gl_info]))
-                        lplist = bayes_gt( cis_qual, trans_qual, other_qual )
-                        score = generate_score2( lplist )
-                        scores.append(score)
-                    if len(scores) > 0:
-                        if 'txt' in args.format:
-                            contig_walker_txt_writer.write( "\t".join([sample_name, str(record), str(mean(scores)), str(scores), str(cis), str(trans), str(other) ])+"\n" )
-                        if 'bed' in args.format:
-                            contig_walker_bed_writer.write( "\t".join([str(record.CHROM), str(record.POS-1), str(record.POS), sample_name, str(mean(scores)) ])+"\n" )
-                        if 'vcf' in args.format:
-                            for call in record.samples:
-                                if call.sample == sample_name:
-                                    update_call_data(call, ['WS'], [mean(scores)], somatic_vcf_reader)
-                if 'vcf' in args.format:
-                    format_list = list(somatic_vcf_reader.formats.keys())
-                    format_list.remove('GT')
-                    format_list.insert(0,'GT')
-                    # Add VAF information to the format field of each sample
-                    record.FORMAT = ":".join(format_list)
-                    contig_walker_vcf_writer.write_record(record)
-            if 'txt' in args.format:
-                contig_walker_txt_writer.close()
-            if 'bed' in args.format:
-                contig_walker_bed_writer.close()
-            if 'vcf' in args.format:
-                contig_walker_vcf_writer.close()
-            q_out.put( contig )
+    def nearest_distance(self, pos0, exclude):
+        i = bisect.bisect_left(self.pos, pos0)
+        best = None
+        for j in range(max(0, i - 2), min(len(self.pos), i + 3)):
+            if self.pos[j] in exclude:
+                continue
+            d = abs(self.pos[j] - pos0)
+            best = d if best is None or d < best else best
+        # look further if the neighbours were all excluded
+        if best is None:
+            for j in range(len(self.pos)):
+                if self.pos[j] not in exclude:
+                    d = abs(self.pos[j] - pos0)
+                    best = d if best is None or d < best else best
+        return best
 
-        # Break the loop if the queue is empty
-        except queue.Empty:
-            break
 
-def update_call_data( call, edit_keys, edit_values, vcf_reader ):
-    """
-    Function to add or update a field to the format field.
-    This will be automatically update in the call object
-    Input: A call object
-    Input: A list with format fields
-    Input: A list with format values
-    """
-    f_keys = list(vcf_reader.formats.keys())
-    d = dict(call.data._asdict())
-    f_vals = []
-    for key in f_keys:
-        if key in edit_keys:
-            f_vals.append(edit_values[edit_keys.index(key)] )
-        elif key in d:
-            f_vals.append(d[key] )
-        else:
-            f_vals.append(None)
-    handy_dict = dict(zip(f_keys, f_vals))
-    f_keys.remove('GT')
-    f_keys.insert(0,'GT')
-    call.data = collections.namedtuple('CallData',f_keys)(**handy_dict)
-
-def generate_score2( gt_lplist ):
-    best, second_best, worst = sorted([ (i, e) for i, e in enumerate(gt_lplist) ], key=lambda x: x[1], reverse=True)[0:3]
-    gt_sum = 0
-    qual = 0
-    for gt in gt_lplist:
+def phased_genotypes(cell, chrom, start0, end0):
+    """{pos0: (gt tuple, ref, alt)} for phased biallelic SNV genotypes of the cell in the optional phased VCF(s)."""
+    out = {}
+    for vf in STATE['phased']:
+        if cell not in vf.header.samples:
+            continue
         try:
-            gt_sum += 10**gt
-        except OverflowError:
-            gt_sum += 0
-    if gt_sum > 0:
-        gt_sum_log = math.log(gt_sum, 10)
-        qual = abs(-10 * (gt_lplist[2] - gt_sum_log)) # phred-scaled probability site is non-reference in this sample
-
-    return( qual )
-
-def log_choose(n, k):
-        """
-        Returns log of given variable.
-        :param n:
-        :param k:
-        """
-        r = 0.0
-        # swap for efficiency if k is more than half of n
-        if k * 2 > n:
-            k = n - k
-        for d in range(1, k + 1):
-            r += math.log(n, 10)
-            r -= math.log(d, 10)
-            n -= 1
-
-        return (r)
-
-def bayes_gt(cis, trans, other):
-        """
-        Returns genotype list
-        :param cis:
-        :param trans:
-        :return list with probabilities of different types:
-        """
-        prob = [1e-3, 0.5, 0.9]
-
-        total = cis + trans + other
-        log_combo = log_choose(int(total), int(trans))
-        lp_cis = log_combo + trans * math.log(prob[0], 10) + cis * math.log(1 - prob[0], 10)
-        lp_fp = log_combo + (trans * math.log(prob[1], 10)) + (cis * math.log(1 - prob[1], 10))
-        lp_trans = log_combo + trans * math.log(prob[2], 10) + cis * math.log(1 - prob[2], 10)
-
-        return [lp_cis, lp_trans, lp_fp]
-        #return [lp_cis, lp_trans]
-
-def get_linked_gl_base( gl_record, sample_name, somatic_align):
-    gl_base_info = None
-    for bam in args.bam:
-        F=pysam.AlignmentFile(bam,'rb')
-        sample_name2 = get_sample_name(F)
-
-        if sample_name != sample_name2:
+            it = vf.fetch(chrom, max(0, start0), min(end0, MAX_POS))
+        except ValueError:
             continue
-        for gl_pileupcolumn in F.pileup(gl_record.CHROM, int(gl_record.POS)-1, int(gl_record.POS), truncate=True, stepper='nofilter',min_base_quality=int(base_phred_quality)):
-            for gl_pileupread in gl_pileupcolumn.pileups:
-                if gl_pileupread.alignment.query_name != somatic_align.query_name:
+        for rec in it:
+            if rec.alts is None or len(rec.alts) != 1 or len(rec.ref) != 1 or len(rec.alts[0]) != 1:
+                continue
+            call = rec.samples[cell]
+            gt = call['GT']
+            if not call.phased or not is_het(gt):
+                continue
+            out[rec.pos - 1] = (tuple(gt), rec.ref.upper(), rec.alts[0].upper())
+    return out
+
+
+def ghet_sample_of(cell):
+    return CFG['ghet_sample'] or cell
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Pass 1: gHet pairs (background discordance)
+# ---------------------------------------------------------------------------------------------------------------------
+def epsilon_bin(task):
+    chrom, bin_start, bin_end = task
+    w = CFG['max_insert']
+    min_bq = CFG['min_bq']
+    out = {}
+    for cell in CFG['cells']:
+        ghets = GhetIndex(ghet_sample_of(cell), chrom, bin_start - 1 - w, bin_end + w + 1)
+        in_bin = [g for g in ghets.items if bin_start - 1 <= g[0] <= bin_end - 1]
+        sampled = in_bin[::CFG['epsilon_stride']]
+        pairs = {}
+        for g1 in sampled:
+            frags = fetch_fragments(cell, chrom, g1[0] - w, g1[0] + w + 1)
+            for views in frags.values():
+                obs1 = []
+                carriers = []
+                for v in views:
+                    if v.covers(g1[0]):
+                        o = ghet_class(v, g1, min_bq)
+                        if o is not None:
+                            obs1.append(o)
+                            carriers.append(v)
+                if not obs1:
                     continue
-                if (gl_pileupread.alignment.is_read1 and somatic_align.is_read2) or (gl_pileupread.alignment.is_read2 and somatic_align.is_read1):
+                a1, _ = combine(obs1, G_OTHER)
+                if a1 == G_OTHER:
                     continue
-                if not isinstance(gl_pileupread.query_position, int):
+                pool = views if CFG['mate_linkage'] else carriers
+                hi = max(v.end for v in pool)
+                for g2 in ghets.between(g1[0] + 1, hi):
+                    obs2 = [o for o in (ghet_class(v, g2, min_bq) for v in pool if v.covers(g2[0])) if o is not None]
+                    if not obs2:
+                        continue
+                    a2, _ = combine(obs2, G_OTHER)
+                    if a2 == G_OTHER:
+                        continue
+                    key = (g1[0], g2[0])
+                    if key not in pairs:
+                        pairs[key] = {'RR': 0, 'RA': 0, 'AR': 0, 'AA': 0}
+                    pairs[key][a1 + a2] += 1
+        phase = phased_genotypes(cell, chrom, bin_start - 1 - w, bin_end + w + 1) if STATE['phased'] else {}
+        alleles = {g[0]: (g[1], g[2]) for g in ghets.items}
+        rows = []
+        for (p1, p2), c in sorted(pairs.items()):
+            shapeit = None
+            if p1 in phase and p2 in phase and phase[p1][1:] == alleles.get(p1) and phase[p2][1:] == alleles.get(p2):
+                # ALT alleles on the same haplotype (0|1 + 0|1 or 1|0 + 1|0) -> diagonal (RR/AA) expected
+                shapeit = 'diag' if phase[p1][0] == phase[p2][0] else 'anti'
+            rows.append((chrom, p1 + 1, p2 + 1, c['RR'], c['RA'], c['AR'], c['AA'], shapeit))
+        out[cell] = rows
+    return out
+
+
+def classify_pair(row, cfg):
+    """Return (status, total, minor, majority) for one gHet pair row."""
+    _, _, _, rr, ra, ar, aa, _ = row
+    total = rr + ra + ar + aa
+    diag, anti = rr + aa, ra + ar
+    majority = 'diag' if diag >= anti else 'anti'
+    minor = min(diag, anti)
+    if total < cfg['epsilon_min_fragments']:
+        return 'few_fragments', total, minor, majority
+    maj_cells = (rr, aa) if majority == 'diag' else (ra, ar)
+    if min(maj_cells) == 0:
+        return 'one_haplotype', total, minor, majority
+    if minor / total > cfg['epsilon_max_pair_discordance']:
+        return 'high_discordance', total, minor, majority
+    return 'usable', total, minor, majority
+
+
+def estimate_epsilon(rows, cfg):
+    stats = collections.Counter()
+    k = n = raw_k = raw_n = 0
+    phase_agree = phase_n = 0
+    for row in rows:
+        status, total, minor, majority = classify_pair(row, cfg)
+        stats[status] += 1
+        if status in ('usable', 'high_discordance'):
+            raw_k += minor
+            raw_n += total
+        if status == 'usable':
+            k += minor
+            n += total
+            if row[7] is not None:
+                phase_n += 1
+                phase_agree += int(row[7] == majority)
+    res = {
+        'pairs_total': len(rows), 'pairs_usable': stats['usable'], 'pairs_few_fragments': stats['few_fragments'],
+        'pairs_one_haplotype': stats['one_haplotype'], 'pairs_high_discordance': stats['high_discordance'],
+        'minor_fragments': k, 'pair_fragments': n,
+        'raw_discordance': raw_k / raw_n if raw_n else float('nan'),
+        'phase_pairs_compared': phase_n,
+        'phase_agreement': phase_agree / phase_n if phase_n else float('nan'),
+    }
+    lo, hi = wilson_interval(k, n)
+    res['ci_low'], res['ci_high'] = lo, hi
+    res['estimate'] = (k + 0.5) / (n + 1) if n else float('nan')
+    if cfg['epsilon'] != 'auto':
+        res['epsilon'], res['status'] = cfg['epsilon'], 'fixed (--epsilon)'
+    elif stats['usable'] < cfg['epsilon_min_pairs']:
+        res['epsilon'], res['status'] = cfg['epsilon_fixed'], 'fallback (%d usable pairs < %d)' % (
+            stats['usable'], cfg['epsilon_min_pairs'])
+    else:
+        res['epsilon'] = min(max(res['estimate'], cfg['epsilon_min']), cfg['epsilon_max'])
+        res['status'] = 'estimated'
+    return res
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Pass 2: score the somatic candidates
+# ---------------------------------------------------------------------------------------------------------------------
+def variant_info(rec):
+    ref = rec.ref.upper()
+    alt = rec.alts[0].upper() if rec.alts else None
+    info = {'chrom': rec.chrom, 'pos': rec.pos, 'pos0': rec.pos - 1, 'ref': ref, 'alt': alt}
+    if alt is None or alt.startswith('<') or '*' in alt or '[' in alt or ']' in alt:
+        info['kind'] = None
+        return info
+    info['is_snv'] = len(ref) == 1 and len(alt) == 1
+    if info['is_snv']:
+        info['kind'] = 'SNV'
+    elif len(ref) == len(alt):
+        info['kind'] = None          # MNV: not scored
+    else:
+        info['kind'] = 'indel'
+        info['indel_len'] = len(alt) - len(ref)
+    return info
+
+
+def score_variant(var, cell, ghets, eps):
+    w = CFG['max_insert']
+    min_bq = CFG['min_bq']
+    pos0 = var['pos0']
+    span = set(range(pos0, pos0 + len(var['ref'])))
+    candidates = [g for g in ghets.between(pos0 - w, pos0 + w + 1) if g[0] not in span]
+    nearest = ghets.nearest_distance(pos0, span)
+    result = {'nearest_ghet': nearest, 'ghets_in_window': len(candidates)}
+    per_ghet = collections.OrderedDict()
+    inf_frags, same_read_frags = set(), set()
+    if candidates:
+        cand_pos = [g[0] for g in candidates]
+        frags = fetch_fragments(cell, var['chrom'], pos0 - w, pos0 + w + 1)
+        for qname, views in frags.items():
+            som = []
+            for v in views:
+                if v.covers(pos0):
+                    o = somatic_class(v, var, min_bq)
+                    if o is not None:
+                        som.append((v, o))
+            if not som:
+                continue
+            s_cls, s_bq = combine([o for _, o in som], S_OTHER)
+            carriers = [v for v, _ in som]
+            pool = views if CFG['mate_linkage'] else carriers
+            lo = min(v.start for v in pool)
+            hi = max(v.end for v in pool)
+            for g in candidates[bisect.bisect_left(cand_pos, lo):bisect.bisect_left(cand_pos, hi)]:
+                obs, from_carrier = [], False
+                for v in pool:
+                    if v.covers(g[0]):
+                        o = ghet_class(v, g, min_bq)
+                        if o is not None:
+                            obs.append(o)
+                            from_carrier = from_carrier or any(v is c for c in carriers)
+                if not obs:
                     continue
-                if (len(gl_record.REF) == 1 and len(gl_record.ALT[0]) == 1):
-                    gl_base = gl_pileupread.alignment.query_sequence[gl_pileupread.query_position]
-                    gl_base_qual = gl_pileupread.alignment.query_qualities[gl_pileupread.query_position]
-                    gl_base_info = (gl_record.CHROM, gl_record.POS, gl_base, gl_base_qual)
-    return( gl_base_info )
+                g_cls, g_bq = combine(obs, G_OTHER)
+                if g[0] not in per_ghet:
+                    per_ghet[g[0]] = {'n_cis': 0, 'n_trans': 0, 'n_other': 0, 'w_cis': 0, 'w_trans': 0, 'w_other': 0}
+                c = per_ghet[g[0]]
+                weight = g_bq + s_bq
+                if s_cls == S_OTHER or g_cls == G_OTHER:
+                    c['n_other'] += 1
+                    c['w_other'] += weight
+                    continue
+                if (g_cls == G_REF) == (s_cls == S_REF):
+                    c['n_cis'] += 1
+                    c['w_cis'] += weight
+                else:
+                    c['n_trans'] += 1
+                    c['w_trans'] += weight
+                inf_frags.add(qname)
+                if from_carrier:
+                    same_read_frags.add(qname)
 
-def get_somatic_alignments( record, sample_name ):
-    """
-    Function to get reads overlapping the somatic variant.
-    Input: Record object
-    Input: Sample name
-    Output: list of tuples ( base, read )
-    """
-    alignments = []
-    for bam in args.bam:
-        F=pysam.AlignmentFile(bam,'rb')
-        sample_name2 = get_sample_name(F)
-
-        if sample_name != sample_name2:
-            continue
-
-        for pileupcolumn in F.pileup(record.CHROM, int(record.POS)-1, int(record.POS), truncate=True, stepper='nofilter',min_base_quality=int(base_phred_quality)):
-            for pileupread in pileupcolumn.pileups:
-                # QC the read
-                if ( check_pileupread( pileupread) ):
-                    # If variant is SNV
-                    if (len(record.REF) == 1 and len(record.ALT[0]) == 1):
-                        base = pileupread.alignment.query_sequence[pileupread.query_position]
-                        base_qual = pileupread.alignment.query_qualities[pileupread.query_position]
-                        alignments.append(((record.CHROM,record.POS,base,base_qual),pileupread.alignment))
-                    # If variant is INDEL
-                    else:
-                        base = pileupread.indel
-                        base_qual = pileupread.alignment.query_qualities[pileupread.query_position]
-                        alignments.append(((record.CHROM,record.POS,base,base_qual),pileupread.alignment))
-
-    return( alignments )
-
-def default_to_regular(d):
-    if isinstance(d, collections.defaultdict):
-        d = {k: default_to_regular(v) for k, v in d.items()}
-    return d
-
-def get_linked_gl_records( germline_contig_vcf_reader, sample_name, contig_chr, contig_start, contig_end ):
-    records = []
-    try:
-        # Try to parse the specific contig from the vcf
-        germline_contig_vcf_reader.fetch(contig_chr, contig_start, contig_end)
-    except:
-        # Skip contig if it is not present in the vcf file
-        return( records )
-    for record in germline_contig_vcf_reader.fetch(contig_chr, contig_start, contig_end):
-        # if ((record.ID and "COSM" not in record.ID) or ("ControlEvidence" in record.FILTER) ) and not record.is_indel:
-        # for call in record.samples:
-            # if call.sample == sample_name and call.is_het:
-        if record.genotype(sample_name).is_het:
-            records.append(record)
-    return( records )
-
-def check_pileupread( pileupread ):
-    """
-    Function to check a pileup read.
-    Returns True if the read needs to be kept and returns False if read can be skipped.
-    Input: Pileupread object
-    Return: True or False
-    """
-    check = True
-    if pileupread.alignment.is_duplicate:
-        check = False
-    elif pileupread.is_del:
-        check = False
-    elif pileupread.is_refskip:
-        check = False
-    elif not pileupread.query_position:
-        check = False
-    elif pileupread.alignment.mapq < int(mapq):
-        check = False
-    elif pileupread.alignment.query_qualities[pileupread.query_position] < int(base_phred_quality):
-        check = False
-
-    return( check )
-
-def get_sample_name( bamfile ):
-    """
-    Function to get the sample name from the bam file
-    Input: An AlignmentFile object of the bam file
-    Return: The sample or False if there is no SM tag in the bam header
-    """
-    header = bamfile.header
-    sample_name = False
-    if 'RG' in header:
-        if type(header['RG']) is list:
-            sample_name = header['RG'][0]['SM']
+    scores, scores_fixed = [], []
+    n_cis = n_trans = n_other = n_minor = 0
+    details = []
+    for gpos0, c in per_ghet.items():
+        n_cis += c['n_cis']
+        n_trans += c['n_trans']
+        n_other += c['n_other']
+        informative = c['n_cis'] + c['n_trans'] > 0
+        if informative:
+            n_minor += min(c['n_cis'], c['n_trans'])
+        if CFG['legacy_scoring']:
+            s = ws_legacy(c['w_cis'], c['w_trans'])
+            scores.append(s)
+            scores_fixed.append(s)
+        elif informative:
+            s = ws_symmetric(c['n_cis'], c['n_trans'], eps)
+            scores.append(s)
+            scores_fixed.append(ws_symmetric(c['n_cis'], c['n_trans'], CFG['epsilon_fixed']))
         else:
-            sample_name = header['RG']['SM']
+            s = None
+        details.append('%d:%d/%d/%d:%s' % (gpos0 + 1, c['n_cis'], c['n_trans'], c['n_other'],
+                                           '.' if s is None else '%.4g' % s))
+    result.update({
+        'WS': statistics.mean(scores) if scores else None,
+        'WS_min': min(scores) if scores else None,
+        'WS_fixed': statistics.mean(scores_fixed) if scores_fixed else None,
+        'ghets_linked': len(per_ghet),
+        'ghets_informative': sum(1 for c in per_ghet.values() if c['n_cis'] + c['n_trans'] > 0),
+        'fragments': len(inf_frags), 'same_read_fragments': len(same_read_frags),
+        'mate_only_fragments': len(inf_frags - same_read_frags),
+        'n_cis': n_cis, 'n_trans': n_trans, 'n_other': n_other,
+        'discordant_fraction': n_minor / (n_cis + n_trans) if n_cis + n_trans else None,
+        'details': ';'.join(details) if details else '.',
+    })
+    return result
 
-    return( sample_name )
 
-def fix_vcf_header( vcf_reader ):
-    """
-    Function to fix fields in the vcf header
-    Input: A vcf reader object
-    Return: The vcf reader object with fixed headers
-    """
-    #dbNSFP_clinvar_clnsig has a Integer type but sometimes it is a String, e.g. 2|2
-    vcf_reader.infos['dbNSFP_clinvar_clnsig'] = pyvcf.parser._Info("dbNSFP_clinvar_clnsig",1,"String","Field 'clinvar_clnsig' from dbNSFP", None, None)
-    #dbNSFP_clinvar_golden_stars has a Integer type but sometimes it is a String, e.g. 0|1
-    vcf_reader.infos['dbNSFP_clinvar_golden_stars'] = pyvcf.parser._Info("dbNSFP_clinvar_golden_stars",1,"String","Field 'clinvar_golden_stars' from dbNSFP", None, None)
-    vcf_reader.infos['dbNSFP_hg18_chr'] = pyvcf.parser._Info("dbNSFP_hg18_chr",1,"String","Field 'hg18_chr' from dbNSFP", None, None)
-    vcf_reader.infos['dbNSFP_hg19_chr'] = pyvcf.parser._Info("dbNSFP_hg19_chr",1,"String","Field 'hg19_chr' from dbNSFP", None, None)
-    return( vcf_reader )
+def iter_bin_records(vf, chrom, bin_start, bin_end):
+    """Records with bin_start <= POS <= bin_end (1-based), each record in exactly one bin."""
+    try:
+        it = vf.fetch(chrom, bin_start - 1, bin_end)
+    except ValueError:
+        return
+    for rec in it:
+        if bin_start <= rec.pos <= bin_end:
+            yield rec
 
-def merge_tmp_files():
-    """
-    Function to merge all the tmp contig files
-    """
-    start = time.time()
-    header = False
-    # Loop through all chromomsomes
-    for contig in contig_list:
-        if 'vcf' in args.format:
-            if not header:
-                os.system('cat walker_tmp/{}.walker.vcf > {}.walker.vcf'.format(contig, somatic_vcf_name))
-                header = True
+
+def score_bin(task):
+    chrom, bin_start, bin_end = task
+    w = CFG['max_insert']
+    ghet_cache = {}
+    results = []
+    for rec in iter_bin_records(STATE['somatic'], chrom, bin_start, bin_end):
+        var = variant_info(rec)
+        per_cell = {}
+        for cell in CFG['cells']:
+            call = rec.samples[cell]
+            if var['kind'] is None or not is_het(call['GT']):
+                continue
+            gs = ghet_sample_of(cell)
+            if gs not in ghet_cache:
+                ghet_cache[gs] = GhetIndex(gs, chrom, bin_start - 1 - 2 * w, bin_end + 2 * w + 1)
+            res = score_variant(var, cell, ghet_cache[gs], CFG['epsilon_by_cell'][cell])
+            res['kind'] = var['kind']
+            res['vaf'] = None
+            if 'AD' in rec.format:
+                ad = call['AD']
+                if ad is not None and len(ad) > 1 and None not in ad[:2] and sum(a for a in ad if a) > 0:
+                    res['vaf'] = ad[1] / sum(a for a in ad if a)
+            per_cell[cell] = res
+        results.append(((rec.pos, rec.ref, rec.alts), per_cell))
+    return results
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Bins and parallel execution
+# ---------------------------------------------------------------------------------------------------------------------
+def make_bins(contigs, lengths, bin_size):
+    bins = []
+    for contig in contigs:
+        length = lengths.get(contig) or MAX_POS
+        start = 1
+        while start <= length:
+            end = min(start + bin_size - 1, length)
+            bins.append((contig, start, end))
+            start = end + 1
+        if bins and bins[-1][0] == contig:
+            bins[-1] = (contig, bins[-1][1], MAX_POS)   # keep records beyond the declared contig length
+    return bins
+
+
+def run_tasks(func, tasks, cfg, threads):
+    if threads == 1 or len(tasks) <= 1:
+        worker_init(cfg)
+        for t in tasks:
+            yield func(t)
+        return
+    ctx = mp.get_context('fork') if 'fork' in mp.get_all_start_methods() and sys.platform != 'darwin' \
+        else mp.get_context('spawn')
+    with ctx.Pool(processes=min(threads, len(tasks)), initializer=worker_init, initargs=(cfg,)) as pool:
+        for r in pool.imap(func, tasks, chunksize=1):
+            yield r
+
+
+def bam_samples(paths):
+    out = collections.OrderedDict()
+    for path in paths:
+        with pysam.AlignmentFile(path, 'rb') as bam:
+            rgs = bam.header.to_dict().get('RG', [])
+            names = sorted({rg['SM'] for rg in rgs if 'SM' in rg})
+            if not names:
+                sys.exit('walker: no read group with an SM tag in %s' % path)
+            if len(names) > 1:
+                sys.exit('walker: more than one SM tag in %s (%s)' % (path, ', '.join(names)))
+            out.setdefault(names[0], []).append(os.path.abspath(path))
+    return out
+
+
+def contig_order(vcf_path, header):
+    with pysam.TabixFile(vcf_path) as tbx:
+        present = list(tbx.contigs)
+    order = {c: i for i, c in enumerate(header.contigs)}
+    return sorted(present, key=lambda c: (order.get(c, len(order)), present.index(c)))
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------------------------------------------------
+TXT_COLUMNS = ['sample', 'chrom', 'pos', 'ref', 'alt', 'type', 'WS', 'WS_min', 'WS_fixed_epsilon', 'ghets_in_window',
+               'ghets_linked', 'ghets_informative', 'fragments', 'same_read_fragments', 'mate_only_fragments', 'n_cis',
+               'n_trans', 'n_other', 'discordant_fraction', 'nearest_ghet_bp', 'vaf', 'ghets']
+
+
+def fmt(x, digits=6):
+    if x is None:
+        return 'NA'
+    if isinstance(x, float):
+        if math.isnan(x):
+            return 'NA'
+        return '%.*g' % (digits, x)
+    return str(x)
+
+
+def add_header_lines(header, cfg, eps_res):
+    header.add_line('##walkerVersion=%s' % __version__)
+    header.add_line('##walkerCommand=%s' % ' '.join(cfg['argv']))
+    for cell in cfg['cells']:
+        e = eps_res[cell]
+        header.add_line('##walkerEpsilon=<Sample=%s,Epsilon=%s,Status="%s">' % (cell, fmt(e['epsilon']), e['status']))
+    defs = [
+        ('WS', '1', 'Float', 'Walker score: phred-scaled probability that the linked-read pattern is not explained by '
+                             'an artefact (mean over informative gHets)'),
+        ('WSN', '1', 'Integer', 'Walker: number of informative gHets'),
+        ('WSF', '1', 'Integer', 'Walker: number of informative fragments (read pairs)'),
+        ('WSD', '1', 'Float', 'Walker: discordant fraction (minority combination over cis+trans, pooled over gHets)'),
+    ]
+    for fid, num, typ, desc in defs:
+        if fid in header.formats:
+            continue
+        header.formats.add(fid, num, typ, desc)
+
+
+def write_outputs(cfg, bins, eps_res, pair_rows):
+    prefix = cfg['output']
+    formats = cfg['formats']
+    vf_in = pysam.VariantFile(cfg['somatic'])
+    add_header_lines(vf_in.header, cfg, eps_res)
+    vcf_out = pysam.VariantFile(prefix + '.walker.vcf', 'w', header=vf_in.header) if 'vcf' in formats else None
+    bed_out = open(prefix + '.walker.bed', 'w', encoding='utf-8') if 'bed' in formats else None
+    txt_out = open(prefix + '.walker.txt', 'w', encoding='utf-8') if 'txt' in formats else None
+    if txt_out:
+        txt_out.write('\t'.join(TXT_COLUMNS) + '\n')
+    qc_rows = collections.defaultdict(list)
+    n_in = n_out = 0
+    worker_cfg = dict(cfg)
+    for (chrom, bs, be), results in zip(bins, run_tasks(score_bin, bins, worker_cfg, cfg['threads'])):
+        records = list(iter_bin_records(vf_in, chrom, bs, be))
+        if len(records) != len(results):
+            sys.exit('walker: internal error, record count mismatch in %s:%d-%d' % (chrom, bs, be))
+        for rec, (key, per_cell) in zip(records, results):
+            if key != (rec.pos, rec.ref, rec.alts):
+                sys.exit('walker: internal error, record order mismatch at %s:%d' % (chrom, rec.pos))
+            n_in += 1
+            for cell, res in per_cell.items():
+                qc_rows[cell].append((chrom, rec.pos, res))
+                alt = rec.alts[0] if rec.alts else '.'
+                if res['WS'] is not None:
+                    if vcf_out:
+                        call = rec.samples[cell]
+                        call['WS'] = round(res['WS'], 4)
+                        call['WSN'] = res['ghets_informative']
+                        call['WSF'] = res['fragments']
+                        if res['discordant_fraction'] is not None:
+                            call['WSD'] = round(res['discordant_fraction'], 4)
+                    if bed_out:
+                        bed_out.write('%s\t%d\t%d\t%s\t%s\n' % (chrom, rec.pos - 1, rec.pos, cell, fmt(res['WS'])))
+                if txt_out:
+                    txt_out.write('\t'.join([cell, chrom, str(rec.pos), rec.ref, alt, res['kind'], fmt(res['WS']),
+                                             fmt(res['WS_min']), fmt(res['WS_fixed']), fmt(res['ghets_in_window']),
+                                             fmt(res['ghets_linked']), fmt(res['ghets_informative']),
+                                             fmt(res['fragments']), fmt(res['same_read_fragments']),
+                                             fmt(res['mate_only_fragments']), fmt(res['n_cis']), fmt(res['n_trans']),
+                                             fmt(res['n_other']), fmt(res['discordant_fraction']),
+                                             fmt(res['nearest_ghet']), fmt(res['vaf']), res['details']]) + '\n')
+            if vcf_out:
+                vcf_out.write(rec)
+                n_out += 1
+    total = sum(1 for _ in pysam.VariantFile(cfg['somatic']))
+    if n_in != total or (vcf_out and n_out != total):
+        sys.exit('walker: internal error, %d input records but %d processed / %d written' % (total, n_in, n_out))
+    for f in (vcf_out, bed_out, txt_out):
+        if f:
+            f.close()
+    if 'txt' in formats:
+        with open(prefix + '.walker.pairs.txt', 'w', encoding='utf-8') as out:
+            out.write('sample\tchrom\tpos1\tpos2\tRR\tRA\tAR\tAA\tshapeit\tstatus\n')
+            for cell in cfg['cells']:
+                for row in pair_rows[cell]:
+                    status = classify_pair(row, cfg)[0]
+                    out.write('\t'.join([cell] + [fmt(x) for x in row[:7]] + [row[7] or 'NA', status]) + '\n')
+    return qc_rows, total
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# QC metrics and report
+# ---------------------------------------------------------------------------------------------------------------------
+def ws_class(ws, cfg):
+    if ws is None:
+        return 'unscored'
+    if ws < cfg['qc_ws_low']:
+        return 'contradicted'
+    if ws >= cfg['qc_ws_high']:
+        return 'supported'
+    return 'intermediate'
+
+
+def qc_metrics(cfg, cell, rows, eps):
+    m = collections.OrderedDict()
+    m['walker_version'] = __version__
+    m['epsilon'] = eps['epsilon']
+    m['epsilon_status'] = eps['status']
+    m['epsilon_estimate'] = eps['estimate']
+    m['epsilon_ci_low'] = eps['ci_low']
+    m['epsilon_ci_high'] = eps['ci_high']
+    m['epsilon_fixed'] = cfg['epsilon_fixed']
+    for k in ('pairs_total', 'pairs_usable', 'pairs_few_fragments', 'pairs_one_haplotype', 'pairs_high_discordance',
+              'minor_fragments', 'pair_fragments', 'raw_discordance', 'phase_pairs_compared', 'phase_agreement'):
+        m['ghet_' + k] = eps[k]
+    for kind in ('all', 'SNV', 'indel'):
+        sel = [r for _, _, r in rows if kind == 'all' or r['kind'] == kind]
+        scored = [r for r in sel if r['WS'] is not None]
+        m['%s_eligible' % kind] = len(sel)
+        m['%s_with_ghet_in_window' % kind] = sum(1 for r in sel if r['ghets_in_window'] > 0)
+        m['%s_scored' % kind] = len(scored)
+        m['%s_scored_fraction' % kind] = len(scored) / len(sel) if sel else float('nan')
+        m['%s_scorable_same_read_only' % kind] = sum(1 for r in sel if r['same_read_fragments'] > 0)
+        ws = sorted(r['WS'] for r in scored)
+        m['%s_WS_median' % kind] = statistics.median(ws) if ws else float('nan')
+        for cls in ('contradicted', 'intermediate', 'supported'):
+            m['%s_%s' % (kind, cls)] = sum(1 for r in scored if ws_class(r['WS'], cfg) == cls)
+            m['%s_%s_fixed_epsilon' % (kind, cls)] = sum(1 for r in scored if ws_class(r['WS_fixed'], cfg) == cls)
+        m['%s_class_changed_vs_fixed_epsilon' % kind] = sum(
+            1 for r in scored if ws_class(r['WS'], cfg) != ws_class(r['WS_fixed'], cfg))
+        frag = [r['fragments'] for r in scored]
+        m['%s_fragments_median' % kind] = statistics.median(frag) if frag else float('nan')
+        disc = [r['discordant_fraction'] for r in scored if r['fragments'] >= 3 and r['discordant_fraction'] is not None]
+        m['%s_discordant_fraction_median' % kind] = statistics.median(disc) if disc else float('nan')
+    return m
+
+
+def write_qc_tsv(cfg, metrics):
+    with open(cfg['output'] + '.walker.qc.tsv', 'w', encoding='utf-8') as out:
+        out.write('sample\tmetric\tvalue\n')
+        for cell, m in metrics.items():
+            for k, v in m.items():
+                out.write('%s\t%s\t%s\n' % (cell, k, fmt(v)))
+
+
+def write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res):
+    import tempfile
+    os.environ.setdefault('MPLCONFIGDIR', os.path.join(tempfile.gettempdir(), 'walker_mpl'))
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    colours = {'SNV': '#1f6fb2', 'indel': '#d95f02', 'fixed': '#7f7f7f', 'cell': '#1b9e77', 'mate': '#e7298a'}
+    lo_thr, hi_thr = cfg['qc_ws_low'], cfg['qc_ws_high']
+
+    def log1p10(x):
+        return math.log10(1 + x)
+
+    def thresholds(ax, axis='x', transform=log1p10):
+        for t, ls in ((lo_thr, ':'), (hi_thr, '--')):
+            (ax.axvline if axis == 'x' else ax.axhline)(transform(t), color='k', ls=ls, lw=0.8)
+
+    def empty(ax, text):
+        ax.text(0.5, 0.5, text, ha='center', va='center', transform=ax.transAxes, fontsize=9, color='0.4')
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    with PdfPages(cfg['output'] + '.walker.qc.pdf') as pdf:
+        for cell in cfg['cells']:
+            rows = [r for _, _, r in qc_rows[cell]]
+            scored = [r for r in rows if r['WS'] is not None]
+            m = metrics[cell]
+            eps = eps_res[cell]
+            e_cell, e_fix = eps['epsilon'], cfg['epsilon_fixed']
+
+            # Page 1: summary
+            fig = plt.figure(figsize=(11.69, 8.27))
+            fig.suptitle('Walker %s QC - %s' % (__version__, cell), fontsize=14, x=0.05, ha='left')
+            lines = [
+                'Somatic VCF: %s' % os.path.basename(cfg['somatic']),
+                'Germline VCF: %s   (gHets: het in %s)' % (os.path.basename(cfg['germline']), cfg['ghet_sample'] or cell),
+                'Settings: mate linkage %s, min MAPQ %d, min BQ %d, window %d bp, scoring %s' % (
+                    'on' if cfg['mate_linkage'] else 'off', cfg['min_mapq'], cfg['min_bq'], cfg['max_insert'],
+                    'legacy (2.x)' if cfg['legacy_scoring'] else 'symmetric'),
+                '',
+                'Background discordance epsilon = %s  [%s]' % (fmt(e_cell, 3), eps['status']),
+                '   estimate %s (95%% CI %s-%s) from %d usable gHet pairs, %d / %d minor fragments; fixed epsilon %s' % (
+                    fmt(eps['estimate'], 3), fmt(eps['ci_low'], 3), fmt(eps['ci_high'], 3), eps['pairs_usable'],
+                    eps['minor_fragments'], eps['pair_fragments'], fmt(e_fix, 3)),
+                '   pairs: %d total, %d < %d fragments, %d one haplotype only, %d discordance > %s; untrimmed %s' % (
+                    eps['pairs_total'], eps['pairs_few_fragments'], cfg['epsilon_min_fragments'],
+                    eps['pairs_one_haplotype'], eps['pairs_high_discordance'],
+                    fmt(cfg['epsilon_max_pair_discordance']), fmt(eps['raw_discordance'], 3)),
+                '   read-based phase vs phased VCF: %s' % (
+                    'agreement %s over %d pairs' % (fmt(eps['phase_agreement'], 3), eps['phase_pairs_compared'])
+                    if eps['phase_pairs_compared'] else 'not available'),
+                '',
+                '%-8s %9s %9s %9s %9s %11s %9s %9s %9s %9s' % ('', 'eligible', 'gHet<win', 'scored', 'same-read',
+                                                            'contradict', 'interm.', 'supported', 'changed', 'med. WS'),
+            ]
+            for kind in ('all', 'SNV', 'indel'):
+                lines.append('%-8s %9d %9d %9d %9d %11d %9d %9d %9d %9s' % (
+                    kind, m['%s_eligible' % kind], m['%s_with_ghet_in_window' % kind], m['%s_scored' % kind],
+                    m['%s_scorable_same_read_only' % kind], m['%s_contradicted' % kind],
+                    m['%s_intermediate' % kind], m['%s_supported' % kind],
+                    m['%s_class_changed_vs_fixed_epsilon' % kind], fmt(m['%s_WS_median' % kind], 4)))
+            lines += ['',
+                      'eligible = het in the cell; gHet<win = a gHet within %d bp; same-read = scorable without mate '
+                      'linkage;' % cfg['max_insert'],
+                      'changed = class differs from the fixed-epsilon score.',
+                      'Classes: contradicted WS < %s, supported WS >= %s.' % (fmt(lo_thr), fmt(hi_thr))]
+            fig.text(0.05, 0.88, '\n'.join(lines), family='monospace', fontsize=8.5, va='top')
+            pdf.savefig(fig)
+            plt.close(fig)
+
+            # Page 2: background discordance
+            fig, axes = plt.subplots(2, 2, figsize=(11.69, 8.27))
+            fig.suptitle('%s - background discordance from gHet pairs' % cell, fontsize=12)
+            classified = [(row, classify_pair(row, cfg)) for row in pair_rows[cell]]
+            usable = [(row, c) for row, c in classified if c[0] == 'usable']
+            high = [(row, c) for row, c in classified if c[0] == 'high_discordance']
+            ax = axes[0][0]
+            if usable or high:
+                bins_d = [i / 40 for i in range(21)]
+                ax.hist([c[2] / c[1] for _, c in usable], bins=bins_d, color=colours['cell'], label='usable')
+                if high:
+                    ax.hist([c[2] / c[1] for _, c in high], bins=bins_d, color='0.7', label='excluded (> max)')
+                ax.axvline(e_cell, color=colours['cell'], ls='--', label='epsilon %s' % fmt(e_cell, 3))
+                ax.axvline(e_fix, color=colours['fixed'], ls=':', label='fixed %s' % fmt(e_fix, 3))
+                ax.set_yscale('log')
+                ax.legend(fontsize=7)
             else:
-                os.system('grep -v \'^#\' walker_tmp/{}.walker.vcf >> {}.walker.vcf'.format(contig, somatic_vcf_name))
-        if 'txt' in args.format:
-            os.system('cat walker_tmp/{}.walker.txt >> {}.walker.txt'.format(contig, somatic_vcf_name))
-        if 'bed' in args.format:
-            os.system('cat walker_tmp/{}.walker.bed >> {}.walker.bed'.format(contig, somatic_vcf_name))
+                empty(ax, 'no gHet pairs with >= %d fragments' % cfg['epsilon_min_fragments'])
+            ax.set_xlabel('minor-combination fraction per gHet pair')
+            ax.set_ylabel('pairs')
+            ax = axes[0][1]
+            groups = collections.defaultdict(lambda: [0, 0])
+            for row, c in usable:
+                b = min(c[1], 30) // 5 * 5
+                groups[b][0] += c[2]
+                groups[b][1] += c[1]
+            if groups:
+                xs = sorted(groups)
+                ys = [groups[x][0] / groups[x][1] for x in xs]
+                ci = [wilson_interval(groups[x][0], groups[x][1]) for x in xs]
+                ax.errorbar(xs, ys, yerr=[[y - c[0] for y, c in zip(ys, ci)], [c[1] - y for y, c in zip(ys, ci)]],
+                            fmt='o-', color=colours['cell'])
+                ax.axhline(e_cell, color=colours['cell'], ls='--')
+                ax.axhline(e_fix, color=colours['fixed'], ls=':')
+            else:
+                empty(ax, 'no usable pairs')
+            ax.set_xlabel('fragments per pair (binned, 30 = 30+)')
+            ax.set_ylabel('pooled discordance')
+            ax = axes[1][0]
+            dist = collections.defaultdict(lambda: [0, 0])
+            for row, c in usable:
+                b = min((row[2] - row[1]) // 100 * 100, 900)
+                dist[b][0] += c[2]
+                dist[b][1] += c[1]
+            if dist:
+                xs = sorted(dist)
+                ax.plot(xs, [dist[x][0] / dist[x][1] for x in xs], 'o-', color=colours['cell'])
+                ax.axhline(e_cell, color=colours['cell'], ls='--')
+            else:
+                empty(ax, 'no usable pairs')
+            ax.set_xlabel('distance between gHets (bp, binned)')
+            ax.set_ylabel('pooled discordance')
+            ax = axes[1][1]
+            ph = collections.defaultdict(lambda: [0, 0])
+            for row, c in usable:
+                if row[7] is not None:
+                    b = min((row[2] - row[1]) // 100 * 100, 900)
+                    ph[b][0] += int(row[7] == c[3])
+                    ph[b][1] += 1
+            if ph:
+                xs = sorted(ph)
+                ax.plot(xs, [ph[x][0] / ph[x][1] for x in xs], 'o-', color='k')
+                ax.set_ylim(0, 1.05)
+                ax.set_ylabel('agreement read phase vs phased VCF')
+                ax.set_xlabel('distance between gHets (bp, binned)')
+            else:
+                empty(ax, 'no phased VCF supplied (--phased-vcf)')
+            fig.tight_layout(rect=(0, 0, 1, 0.95))
+            pdf.savefig(fig)
+            plt.close(fig)
 
-    time.sleep(5)
-#    os.system("rm -rf walker_tmp")
-if __name__ == "__main__":
-    main()
-    merge_tmp_files()
+            # Page 3: impact of the per-cell epsilon
+            fig, axes = plt.subplots(2, 2, figsize=(11.69, 8.27))
+            fig.suptitle('%s - impact of the per-cell epsilon (%s) vs fixed epsilon (%s)' % (
+                cell, fmt(e_cell, 3), fmt(e_fix, 3)), fontsize=12)
+            ax = axes[0][0]
+            if scored:
+                for kind in ('SNV', 'indel'):
+                    sel = [r for r in scored if r['kind'] == kind]
+                    ax.scatter([log1p10(r['WS_fixed']) for r in sel], [log1p10(r['WS']) for r in sel], s=6,
+                               alpha=0.5, color=colours[kind], label=kind)
+                lim = max(log1p10(max(r['WS'] for r in scored)), log1p10(max(r['WS_fixed'] for r in scored))) + 0.1
+                ax.plot([0, lim], [0, lim], color='0.6', lw=0.8)
+                thresholds(ax, 'x')
+                thresholds(ax, 'y')
+                ax.legend(fontsize=7)
+            else:
+                empty(ax, 'no scored variants')
+            ax.set_xlabel('log10(1 + WS), fixed epsilon')
+            ax.set_ylabel('log10(1 + WS), per-cell epsilon')
+            ax = axes[0][1]
+            ax.axis('off')
+            classes = ['contradicted', 'intermediate', 'supported']
+            table = [[sum(1 for r in scored if ws_class(r['WS_fixed'], cfg) == a and ws_class(r['WS'], cfg) == b)
+                      for b in classes] for a in classes]
+            tb = ax.table(cellText=[[str(v) for v in row] for row in table], rowLabels=['fixed: ' + c for c in classes],
+                          colLabels=['cell: ' + c for c in classes], loc='center')
+            tb.auto_set_font_size(False)
+            tb.set_fontsize(8)
+            tb.scale(1, 1.6)
+            ax.set_title('class changes (rows: fixed epsilon, columns: per-cell epsilon)', fontsize=9)
+            ax = axes[1][0]
+            ns = list(range(1, 31))
+            for k_disc, col in ((0, '#1b9e77'), (1, '#d95f02'), (2, '#7570b3')):
+                ax.plot(ns, [log1p10(ws_symmetric(n, k_disc, e_cell)) for n in ns], color=col,
+                        label='%d discordant, per-cell' % k_disc)
+                ax.plot(ns, [log1p10(ws_symmetric(n, k_disc, e_fix)) for n in ns], color=col, ls=':',
+                        label='%d discordant, fixed' % k_disc)
+            thresholds(ax, 'y')
+            ax.set_xlabel('concordant fragments at one gHet')
+            ax.set_ylabel('log10(1 + WS)')
+            ax.legend(fontsize=6.5)
+            ax.set_title('score as a function of the evidence (symmetric model)', fontsize=9)
+            ax = axes[1][1]
+            if scored:
+                hb = [i / 10 for i in range(0, int(10 * max(log1p10(max(r['WS'] for r in scored)),
+                                                         log1p10(max(r['WS_fixed'] for r in scored)))) + 2)]
+                ax.hist([log1p10(r['WS_fixed']) for r in scored], bins=hb, histtype='step', color=colours['fixed'],
+                        label='fixed epsilon')
+                ax.hist([log1p10(r['WS']) for r in scored], bins=hb, histtype='step', color=colours['cell'],
+                        label='per-cell epsilon')
+                thresholds(ax, 'x')
+                ax.legend(fontsize=7)
+            else:
+                empty(ax, 'no scored variants')
+            ax.set_xlabel('log10(1 + WS)')
+            ax.set_ylabel('variants')
+            fig.tight_layout(rect=(0, 0, 1, 0.95))
+            pdf.savefig(fig)
+            plt.close(fig)
+
+            # Page 4: Walker scores
+            fig, axes = plt.subplots(2, 2, figsize=(11.69, 8.27))
+            fig.suptitle('%s - Walker scores' % cell, fontsize=12)
+            ax = axes[0][0]
+            if scored:
+                hb = [i / 10 for i in range(0, int(10 * log1p10(max(r['WS'] for r in scored))) + 2)]
+                ax.hist([[log1p10(r['WS']) for r in scored if r['kind'] == k] for k in ('SNV', 'indel')], bins=hb,
+                        stacked=True, color=[colours['SNV'], colours['indel']], label=['SNV', 'indel'])
+                thresholds(ax, 'x')
+                ax.legend(fontsize=7)
+            else:
+                empty(ax, 'no scored variants')
+            ax.set_xlabel('log10(1 + WS)')
+            ax.set_ylabel('variants')
+            ax = axes[0][1]
+            sel = [r for r in scored if r['vaf'] is not None]
+            if sel:
+                for kind in ('SNV', 'indel'):
+                    s2 = [r for r in sel if r['kind'] == kind]
+                    ax.scatter([r['vaf'] for r in s2], [log1p10(r['WS']) for r in s2], s=6, alpha=0.5,
+                               color=colours[kind], label=kind)
+                thresholds(ax, 'y')
+                ax.legend(fontsize=7)
+            else:
+                empty(ax, 'no VAF (FORMAT/AD) available')
+            ax.set_xlabel('VAF in the cell')
+            ax.set_ylabel('log10(1 + WS)')
+            ax = axes[1][0]
+            if scored:
+                ax.scatter([r['fragments'] for r in scored], [log1p10(r['WS']) for r in scored], s=6, alpha=0.5,
+                           c=[colours[r['kind']] for r in scored])
+                thresholds(ax, 'y')
+            else:
+                empty(ax, 'no scored variants')
+            ax.set_xlabel('informative fragments')
+            ax.set_ylabel('log10(1 + WS)')
+            ax = axes[1][1]
+            disc = [r['discordant_fraction'] for r in scored if r['fragments'] >= 3 and r['discordant_fraction'] is not None]
+            if disc:
+                ax.hist(disc, bins=[i / 40 for i in range(21)], color=colours['SNV'])
+                top = ax.get_ylim()[1]
+                for x, lab in ((0.0, 'true'), (0.25, 'early ampl.'), (0.5, 'lesion')):
+                    ax.axvline(x, color='k', ls=':', lw=0.8)
+                    ax.text(x + 0.005, top * 0.97, lab, fontsize=7, va='top')
+            else:
+                empty(ax, 'no variants with >= 3 informative fragments')
+            ax.set_xlabel('discordant fraction per variant (>= 3 fragments; LiRA expectations marked)')
+            ax.set_ylabel('variants')
+            fig.tight_layout(rect=(0, 0, 1, 0.95))
+            pdf.savefig(fig)
+            plt.close(fig)
+
+            # Page 5: informativeness
+            fig, axes = plt.subplots(2, 2, figsize=(11.69, 8.27))
+            fig.suptitle('%s - informativeness' % cell, fontsize=12)
+            ax = axes[0][0]
+            edges = [0, 50, 100, 150, 200, 300, 400, 500, 750, 1000]
+            xs, y_all, y_same, ns_ = [], [], [], []
+            for a, b in zip(edges[:-1], edges[1:]):
+                sel = [r for r in rows if r['nearest_ghet'] is not None and a <= r['nearest_ghet'] < b]
+                if sel:
+                    xs.append((a + b) / 2)
+                    y_all.append(sum(1 for r in sel if r['WS'] is not None) / len(sel))
+                    y_same.append(sum(1 for r in sel if r['same_read_fragments'] > 0) / len(sel))
+                    ns_.append(len(sel))
+            if xs:
+                ax.plot(xs, y_all, 'o-', color=colours['mate'], label='scored (with mate linkage)'
+                        if cfg['mate_linkage'] else 'scored')
+                ax.plot(xs, y_same, 's--', color=colours['SNV'], label='scorable on the same read only')
+                ax.set_ylim(0, 1.05)
+                ax.legend(fontsize=7)
+            else:
+                empty(ax, 'no eligible variants')
+            ax.set_xlabel('distance to the nearest gHet (bp)')
+            ax.set_ylabel('fraction of eligible variants')
+            ax = axes[0][1]
+            if scored:
+                top = max(r['fragments'] for r in scored)
+                hb = list(range(0, min(top, 60) + 2))
+                ax.hist([[min(r['same_read_fragments'], 60) for r in scored],
+                         [min(r['mate_only_fragments'], 60) for r in scored]], bins=hb,
+                        color=[colours['SNV'], colours['mate']], label=['same read', 'mate only'])
+                ax.legend(fontsize=7)
+            else:
+                empty(ax, 'no scored variants')
+            ax.set_xlabel('informative fragments per scored variant (60 = 60+)')
+            ax.set_ylabel('variants')
+            ax = axes[1][0]
+            per_chrom = collections.OrderedDict()
+            for chrom, _, r in qc_rows[cell]:
+                c = per_chrom.setdefault(chrom, [0, 0])
+                c[0] += 1
+                c[1] += int(r['WS'] is not None)
+            if per_chrom:
+                names = list(per_chrom)
+                ax.bar(range(len(names)), [per_chrom[n][0] for n in names], color='0.8', label='eligible')
+                ax.bar(range(len(names)), [per_chrom[n][1] for n in names], color=colours['cell'], label='scored')
+                ax.set_xticks(range(len(names)))
+                ax.set_xticklabels(names, rotation=90, fontsize=6)
+                ax.legend(fontsize=7)
+            else:
+                empty(ax, 'no eligible variants')
+            ax.set_ylabel('variants')
+            ax = axes[1][1]
+            if scored:
+                ax.hist([min(r['ghets_informative'], 10) for r in scored], bins=range(1, 12), color=colours['SNV'])
+            else:
+                empty(ax, 'no scored variants')
+            ax.set_xlabel('informative gHets per scored variant (10 = 10+)')
+            ax.set_ylabel('variants')
+            fig.tight_layout(rect=(0, 0, 1, 0.95))
+            pdf.savefig(fig)
+            plt.close(fig)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------------------------------------------------
+def main(argv=None):
+    args = parse_args(argv)
+    sm = bam_samples(args.bam)
+    somatic = pysam.VariantFile(args.somatic)
+    germline = pysam.VariantFile(args.germline)
+    vcf_samples = list(somatic.header.samples)
+    if args.sample:
+        for s in args.sample:
+            if s not in vcf_samples:
+                sys.exit('walker: sample %s is not in %s' % (s, args.somatic))
+            if s not in sm:
+                sys.exit('walker: no BAM with SM %s' % s)
+        cells = list(args.sample)
+    else:
+        cells = [s for s in vcf_samples if s in sm]
+    if not cells:
+        sys.exit('walker: no somatic VCF sample has a BAM (SM tags: %s)' % ', '.join(sm))
+    for cell in cells:
+        gs = args.ghet_sample or cell
+        if gs not in germline.header.samples:
+            sys.exit('walker: sample %s is not in the germline VCF %s' % (gs, args.germline))
+    for path in args.phased_vcf or []:
+        if not os.path.exists(path):
+            sys.exit('walker: phased VCF %s not found' % path)
+
+    bam_contigs = set()
+    with pysam.AlignmentFile(sm[cells[0]][0], 'rb') as bam:
+        bam_contigs = set(bam.references)
+    som_contigs = contig_order(args.somatic, somatic.header)
+    missing = [c for c in som_contigs if c not in bam_contigs]
+    if missing:
+        sys.stderr.write('walker: warning: somatic contigs not in the BAM (check chromosome naming): %s\n'
+                         % ', '.join(missing[:10]))
+    lengths = {c: somatic.header.contigs[c].length for c in somatic.header.contigs}
+    for c in germline.header.contigs:
+        lengths.setdefault(c, germline.header.contigs[c].length)
+
+    cfg = {
+        'argv': ['walker.py'] + (argv if argv is not None else sys.argv[1:]),
+        'germline': os.path.abspath(args.germline), 'somatic': os.path.abspath(args.somatic),
+        'output': args.output, 'formats': args.format, 'threads': args.threads, 'cells': cells,
+        'cell_bams': {c: sm[c] for c in cells}, 'ghet_sample': args.ghet_sample,
+        'phased_vcfs': [os.path.abspath(p) for p in (args.phased_vcf or [])],
+        'min_mapq': args.min_mapq, 'min_bq': args.min_bq, 'max_insert': args.max_insert,
+        'mate_linkage': not args.no_mate_linkage, 'include_improper_pairs': args.include_improper_pairs,
+        'legacy_scoring': args.legacy_scoring, 'epsilon': args.epsilon, 'epsilon_fixed': args.epsilon_fixed,
+        'epsilon_min': args.epsilon_min, 'epsilon_max': args.epsilon_max, 'epsilon_stride': args.epsilon_stride,
+        'epsilon_min_fragments': args.epsilon_min_fragments, 'epsilon_min_pairs': args.epsilon_min_pairs,
+        'epsilon_max_pair_discordance': args.epsilon_max_pair_discordance,
+        'qc_ws_low': args.qc_ws_low, 'qc_ws_high': args.qc_ws_high,
+    }
+
+    # Pass 1: gHet pairs over the whole germline VCF (contigs present in the BAM)
+    germ_contigs = [c for c in contig_order(args.germline, germline.header) if c in bam_contigs]
+    eps_bins = make_bins(germ_contigs, lengths, args.bin_size)
+    pair_rows = {cell: [] for cell in cells}
+    for res in run_tasks(epsilon_bin, eps_bins, cfg, args.threads):
+        for cell, rows in res.items():
+            pair_rows[cell].extend(rows)
+    eps_res = {cell: estimate_epsilon(pair_rows[cell], cfg) for cell in cells}
+    cfg['epsilon_by_cell'] = {cell: eps_res[cell]['epsilon'] for cell in cells}
+    for cell in cells:
+        e = eps_res[cell]
+        sys.stderr.write('walker: %s epsilon %s (%s; %d usable gHet pairs)\n'
+                         % (cell, fmt(e['epsilon'], 4), e['status'], e['pairs_usable']))
+
+    # Pass 2: score and write
+    som_bins = make_bins(som_contigs, lengths, args.bin_size)
+    qc_rows, total = write_outputs(cfg, som_bins, eps_res, pair_rows)
+    metrics = collections.OrderedDict((cell, qc_metrics(cfg, cell, qc_rows[cell], eps_res[cell])) for cell in cells)
+    write_qc_tsv(cfg, metrics)
+    if 'pdf' in args.format:
+        write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res)
+    sys.stderr.write('walker: %d records written\n' % total)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
