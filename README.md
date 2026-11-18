@@ -58,8 +58,16 @@ Contig names must be the same in all inputs (Walker warns when somatic contigs a
 | `--epsilon-fixed` | 0.001 | fallback and QC comparison |
 | `--legacy-scoring` | off | 2.x scoring (base qualities as counts, probabilities 1e-3/0.5/0.9, uninformative gHets in the mean; numerically stable) |
 | `--phased-vcf` | none | phased VCF(s) (e.g. SHAPEIT) to compare read-based and statistical phase in the QC report |
+| `--reference` | none | indexed FASTA; enables the 96-channel profiles in the QC report |
+| `--profile-min-fragments` | 3 | informative fragments needed to call a variant "contradicted" in the profiles |
+| `--profile-min-variants` | 20 | supported and contradicted SNVs needed to estimate the artefact share of the unscored candidates |
 | `--qc-ws-low` / `--qc-ws-high` | 1 / 15 | class boundaries in the QC report |
 | `--bin-size` | 1e7 | parallel work unit |
+
+Profiles use candidate SNVs only: FILTER PASS (or empty) and, if present, the cell's FORMAT/FT PASS (in PTATO the
+input is SMuRF's per-cell filtered VCF, so all records are candidates). Only ~25% of candidates are typically within
+reach of a gHet, so the unscored class still contains artefacts; the mixture estimate shows how many, assuming the
+supported and contradicted profiles represent true mutations and artefacts.
 
 Every candidate is scored only for cells in which it is heterozygous (GT); MNVs and symbolic alleles are not scored.
 gHets are biallelic SNVs, heterozygous in the gHet sample.
@@ -73,7 +81,7 @@ gHets are biallelic SNVs, heterozygous in the gHet sample.
 | `<prefix>.walker.txt` (`-f txt`) | one row per candidate and cell, with header: counts, WS, WS with the fixed ε, fragments on the same read / mate only, nearest gHet, VAF, per-gHet `pos:cis/trans/other:score` |
 | `<prefix>.walker.pairs.txt` (`-f txt`) | the gHet pairs used for ε: allele-combination counts, phased-VCF orientation, status |
 | `<prefix>.walker.qc.tsv` (always) | QC metrics per cell (`sample`, `metric`, `value`) |
-| `<prefix>.walker.qc.pdf` (`-f pdf`) | QC report, 5 pages per cell: summary; background discordance (pair discordance, against fragment count and distance, agreement with the phased VCF); impact of the per-cell ε (score scatter, class-change table, score curves, distributions); Walker scores (distribution, against VAF and fragments, discordant fraction with the LiRA expectations); informativeness (scored fraction against distance to the nearest gHet with and without mate linkage, fragments on the same read vs mate only, per chromosome, gHets per candidate) |
+| `<prefix>.walker.qc.pdf` (`-f pdf`) | QC report, 5 pages per cell: summary; background discordance (pair discordance, against fragment count and distance, agreement with the phased VCF); impact of the per-cell ε (score scatter, class-change table, score curves, distributions); Walker scores (distribution, against VAF and fragments, discordant fraction with the LiRA expectations); informativeness (scored fraction against distance to the nearest gHet with and without mate linkage, fragments on the same read vs mate only, per chromosome, gHets per candidate); with `--reference` a 6th page: 96-channel profiles of the candidate SNVs that are supported, contradicted, unscored and all, cosine similarities (also against the fixed-ε classes) and an indicative artefact share of the unscored candidates (least-squares mixture of the contradicted and supported profiles) |
 
 ## Tests
 

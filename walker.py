@@ -86,6 +86,8 @@ def parse_args(argv=None):
     io.add_argument('--phased-vcf', action='append', default=None,
                     help='Optional phased VCF(s) (e.g. SHAPEIT output) for the QC comparison of read-based and '
                          'statistical phase; not used for scoring (repeatable, e.g. one per chromosome)')
+    io.add_argument('--reference', default=None,
+                    help='Reference FASTA (indexed) for the 96-channel SNV profiles in the QC report (optional)')
     io.add_argument('--bin-size', type=int, default=10_000_000, help='Bin size for parallel processing (default 1e7)')
 
     rd = p.add_argument_group('read selection')
@@ -125,6 +127,11 @@ def parse_args(argv=None):
     qc.add_argument('--qc-ws-high', type=float, default=15.0,
                     help='WS at or above this = "supported" in the QC report (default 15, about 5 concordant '
                          'fragments without discordance)')
+    qc.add_argument('--profile-min-fragments', type=int, default=3,
+                    help='Minimum informative fragments for a "contradicted" variant in the profiles (default 3)')
+    qc.add_argument('--profile-min-variants', type=int, default=20,
+                    help='Minimum supported and contradicted SNVs to estimate the artefact share of the unscored '
+                         'candidates (default 20)')
     p.add_argument('-v', '--version', action='version', version='v' + __version__)
 
     args = p.parse_args(argv)
@@ -321,6 +328,43 @@ def ghet_class(view, ghet, min_bq):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Mutation context (96 channels, pyrimidine reference)
+# ---------------------------------------------------------------------------------------------------------------------
+SBS_TYPES = ('C>A', 'C>G', 'C>T', 'T>A', 'T>C', 'T>G')
+SBS96 = ['%s[%s]%s' % (a, t, b) for t in SBS_TYPES for a in 'ACGT' for b in 'ACGT']
+COMPLEMENT = str.maketrans('ACGT', 'TGCA')
+
+
+def sbs96_context(fasta, chrom, pos0, ref, alt):
+    """'A[C>T]G' for an SNV, or 'mismatch' if the FASTA base differs from REF, or None (N / unknown contig)."""
+    try:
+        tri = fasta.fetch(chrom, max(0, pos0 - 1), pos0 + 2).upper()
+    except (KeyError, ValueError, IndexError):
+        return None
+    if len(tri) != 3 or any(b not in 'ACGT' for b in tri) or alt not in 'ACGT':
+        return None
+    if tri[1] != ref:
+        return 'mismatch'
+    if ref in 'AG':
+        tri, ref, alt = tri.translate(COMPLEMENT)[::-1], ref.translate(COMPLEMENT), alt.translate(COMPLEMENT)
+    return '%s[%s>%s]%s' % (tri[0], ref, alt, tri[2])
+
+
+def is_candidate(rec, call):
+    """FILTER PASS (or empty) and, if present, the cell's FORMAT/FT PASS (or empty)."""
+    filters = list(rec.filter.keys())
+    if filters and filters != ['PASS']:
+        return False
+    if 'FT' in rec.format:
+        ft = call['FT']
+        if isinstance(ft, (tuple, list)):
+            ft = ft[0] if ft else None
+        if ft not in (None, '.', 'PASS'):
+            return False
+    return True
+
+
+# ---------------------------------------------------------------------------------------------------------------------
 # Worker setup and data access
 # ---------------------------------------------------------------------------------------------------------------------
 def worker_init(cfg):
@@ -331,6 +375,7 @@ def worker_init(cfg):
         'germline': pysam.VariantFile(cfg['germline']),
         'somatic': pysam.VariantFile(cfg['somatic']),
         'phased': [pysam.VariantFile(path) for path in cfg['phased_vcfs']],
+        'fasta': pysam.FastaFile(cfg['reference']) if cfg['reference'] else None,
     }
 
 
@@ -667,6 +712,10 @@ def score_bin(task):
                 ghet_cache[gs] = GhetIndex(gs, chrom, bin_start - 1 - 2 * w, bin_end + 2 * w + 1)
             res = score_variant(var, cell, ghet_cache[gs], CFG['epsilon_by_cell'][cell])
             res['kind'] = var['kind']
+            res['candidate'] = is_candidate(rec, call)
+            res['context'] = None
+            if var['kind'] == 'SNV' and STATE['fasta'] is not None:
+                res['context'] = sbs96_context(STATE['fasta'], var['chrom'], var['pos0'], var['ref'], var['alt'])
             res['vaf'] = None
             if 'AD' in rec.format:
                 ad = call['AD']
@@ -733,7 +782,7 @@ def contig_order(vcf_path, header):
 # ---------------------------------------------------------------------------------------------------------------------
 TXT_COLUMNS = ['sample', 'chrom', 'pos', 'ref', 'alt', 'type', 'WS', 'WS_min', 'WS_fixed_epsilon', 'ghets_in_window',
                'ghets_linked', 'ghets_informative', 'fragments', 'same_read_fragments', 'mate_only_fragments', 'n_cis',
-               'n_trans', 'n_other', 'discordant_fraction', 'nearest_ghet_bp', 'vaf', 'ghets']
+               'n_trans', 'n_other', 'discordant_fraction', 'nearest_ghet_bp', 'vaf', 'candidate', 'context', 'ghets']
 
 
 def fmt(x, digits=6):
@@ -806,7 +855,9 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
                                              fmt(res['fragments']), fmt(res['same_read_fragments']),
                                              fmt(res['mate_only_fragments']), fmt(res['n_cis']), fmt(res['n_trans']),
                                              fmt(res['n_other']), fmt(res['discordant_fraction']),
-                                             fmt(res['nearest_ghet']), fmt(res['vaf']), res['details']]) + '\n')
+                                             fmt(res['nearest_ghet']), fmt(res['vaf']),
+                                             'yes' if res['candidate'] else 'no', res['context'] or 'NA',
+                                             res['details']]) + '\n')
             if vcf_out:
                 vcf_out.write(rec)
                 n_out += 1
@@ -839,6 +890,77 @@ def ws_class(ws, cfg):
     return 'intermediate'
 
 
+PROFILE_CLASSES = ('supported', 'contradicted', 'unscored', 'all candidates')
+
+
+def normalise(counts):
+    total = sum(counts)
+    return [c / total for c in counts] if total else None
+
+
+def cosine(a, b):
+    if a is None or b is None:
+        return float('nan')
+    na, nb = math.sqrt(sum(x * x for x in a)), math.sqrt(sum(x * x for x in b))
+    return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else float('nan')
+
+
+def artefact_share(target, artefact, real):
+    """Least-squares w in [0, 1] with target ~ w*artefact + (1-w)*real (normalised profiles), and the fit cosine."""
+    if target is None or artefact is None or real is None:
+        return float('nan'), float('nan')
+    diff = [c - r for c, r in zip(artefact, real)]
+    denom = sum(d * d for d in diff)
+    if denom == 0:
+        return float('nan'), float('nan')
+    w = sum((t - r) * d for t, r, d in zip(target, real, diff)) / denom
+    w = min(1.0, max(0.0, w))
+    fit = [w * c + (1 - w) * r for c, r in zip(artefact, real)]
+    return w, cosine(target, fit)
+
+
+def profile_summary(cfg, rows):
+    """96-channel counts per class for candidate SNVs with a context; per-cell and fixed-epsilon classes."""
+    idx = {c: i for i, c in enumerate(SBS96)}
+    out = {'mismatch': 0, 'no_context': 0, 'non_candidate': 0}
+    counts = {}
+    for suffix, key in (('', 'WS'), (' (fixed eps)', 'WS_fixed')):
+        for cls in PROFILE_CLASSES:
+            counts[cls + suffix] = [0] * 96
+        for r in rows:
+            if r['kind'] != 'SNV':
+                continue
+            if not r['candidate']:
+                if not suffix:
+                    out['non_candidate'] += 1
+                continue
+            ctx = r['context']
+            if ctx is None or ctx == 'mismatch':
+                if not suffix:
+                    out['mismatch' if ctx == 'mismatch' else 'no_context'] += 1
+                continue
+            i = idx[ctx]
+            counts['all candidates' + suffix][i] += 1
+            ws = r[key]
+            if ws is None:
+                counts['unscored' + suffix][i] += 1
+            elif ws >= cfg['qc_ws_high']:
+                counts['supported' + suffix][i] += 1
+            elif ws < cfg['qc_ws_low'] and r['fragments'] >= cfg['profile_min_fragments']:
+                counts['contradicted' + suffix][i] += 1
+    out['counts'] = counts
+    out['n'] = {k: sum(v) for k, v in counts.items()}
+    prof = {k: normalise(v) for k, v in counts.items()}
+    out['profiles'] = prof
+    enough = (out['n']['supported'] >= cfg['profile_min_variants']
+              and out['n']['contradicted'] >= cfg['profile_min_variants'])
+    for target in ('unscored', 'all candidates'):
+        w, fit = artefact_share(prof[target], prof['contradicted'], prof['supported']) if enough else (
+            float('nan'), float('nan'))
+        out['share_' + target] = (w, fit)
+    return out
+
+
 def qc_metrics(cfg, cell, rows, eps):
     m = collections.OrderedDict()
     m['walker_version'] = __version__
@@ -851,6 +973,24 @@ def qc_metrics(cfg, cell, rows, eps):
     for k in ('pairs_total', 'pairs_usable', 'pairs_few_fragments', 'pairs_one_haplotype', 'pairs_high_discordance',
               'minor_fragments', 'pair_fragments', 'raw_discordance', 'phase_pairs_compared', 'phase_agreement'):
         m['ghet_' + k] = eps[k]
+    if cfg['reference']:
+        ps = profile_summary(cfg, [r for _, _, r in rows])
+        for k in ('non_candidate', 'mismatch', 'no_context'):
+            m['profile_snvs_' + k] = ps[k]
+        for cls, n in ps['n'].items():
+            m['profile_n_' + cls.replace(' ', '_').replace('(', '').replace(')', '')] = n
+        pr = ps['profiles']
+        m['profile_cosine_supported_contradicted'] = cosine(pr['supported'], pr['contradicted'])
+        m['profile_cosine_unscored_contradicted'] = cosine(pr['unscored'], pr['contradicted'])
+        m['profile_cosine_unscored_supported'] = cosine(pr['unscored'], pr['supported'])
+        m['profile_cosine_supported_fixed_vs_cell_eps'] = cosine(pr['supported'], pr['supported (fixed eps)'])
+        m['profile_cosine_contradicted_fixed_vs_cell_eps'] = cosine(pr['contradicted'],
+                                                                     pr['contradicted (fixed eps)'])
+        for target in ('unscored', 'all candidates'):
+            w, fit = ps['share_' + target]
+            key = target.replace(' ', '_')
+            m['profile_artefact_share_%s' % key] = w
+            m['profile_artefact_share_%s_fit_cosine' % key] = fit
     for kind in ('all', 'SNV', 'indel'):
         sel = [r for _, _, r in rows if kind == 'all' or r['kind'] == kind]
         scored = [r for r in sel if r['WS'] is not None]
@@ -1197,6 +1337,65 @@ def write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res):
             pdf.savefig(fig)
             plt.close(fig)
 
+            # Page 6: 96-channel profiles of the candidate SNVs by Walker class
+            if not cfg['reference']:
+                continue
+            ps = profile_summary(cfg, rows)
+            type_colours = ['#03BCEE', '#010101', '#E32926', '#CAC9C9', '#A1CE63', '#EBC6C4']
+            fig = plt.figure(figsize=(11.69, 8.27))
+            fig.suptitle('%s - 96-channel profiles of candidate SNVs by Walker class (per-cell epsilon)' % cell,
+                         fontsize=12)
+            gs = fig.add_gridspec(5, 1, height_ratios=[1, 1, 1, 1, 0.9], hspace=0.45)
+            for k, cls in enumerate(PROFILE_CLASSES):
+                ax = fig.add_subplot(gs[k, 0])
+                prof = ps['profiles'][cls]
+                n = ps['n'][cls]
+                if prof is None:
+                    empty(ax, '%s: no SNVs' % cls)
+                    continue
+                ax.bar(range(96), prof, color=[type_colours[i // 16] for i in range(96)], width=0.8)
+                ax.set_xlim(-0.6, 95.6)
+                ax.set_xticks([])
+                ax.tick_params(axis='y', labelsize=6)
+                ax.set_ylabel('fraction', fontsize=7)
+                label = {'supported': 'supported (WS >= %s)' % fmt(hi_thr),
+                         'contradicted': 'contradicted (WS < %s, >= %d fragments)' % (
+                             fmt(lo_thr), cfg['profile_min_fragments']),
+                         'unscored': 'unscored (no informative gHet)',
+                         'all candidates': 'all candidate SNVs'}[cls]
+                ax.text(0.005, 0.95, '%s, n = %d' % (label, n), transform=ax.transAxes, fontsize=8, va='top')
+                if k == 0:
+                    for t, name in enumerate(SBS_TYPES):
+                        ax.text(t * 16 + 7.5, 1.02, name, transform=ax.get_xaxis_transform(), ha='center',
+                                fontsize=8, color=type_colours[t], weight='bold')
+            ax = fig.add_subplot(gs[4, 0])
+            ax.axis('off')
+            pr = ps['profiles']
+            lines = [
+                'cosine similarity: supported vs contradicted %s; unscored vs contradicted %s; unscored vs supported %s'
+                % (fmt(cosine(pr['supported'], pr['contradicted']), 3),
+                   fmt(cosine(pr['unscored'], pr['contradicted']), 3),
+                   fmt(cosine(pr['unscored'], pr['supported']), 3)),
+                'per-cell vs fixed epsilon: supported %s (n %d vs %d), contradicted %s (n %d vs %d)' % (
+                    fmt(cosine(pr['supported'], pr['supported (fixed eps)']), 3), ps['n']['supported'],
+                    ps['n']['supported (fixed eps)'],
+                    fmt(cosine(pr['contradicted'], pr['contradicted (fixed eps)']), 3), ps['n']['contradicted'],
+                    ps['n']['contradicted (fixed eps)']),
+            ]
+            for target in ('unscored', 'all candidates'):
+                w, fit = ps['share_' + target]
+                lines.append('indicative artefact share of %s: %s (profile = w x contradicted + (1-w) x supported; '
+                             'fit cosine %s)' % (target, fmt(w, 3), fmt(fit, 3)))
+            lines.append('excluded SNVs: %d not candidates (FILTER/FT), %d REF differs from the FASTA, %d no context'
+                         % (ps['non_candidate'], ps['mismatch'], ps['no_context']))
+            if not (ps['n']['supported'] >= cfg['profile_min_variants']
+                    and ps['n']['contradicted'] >= cfg['profile_min_variants']):
+                lines.append('artefact share not estimated: fewer than %d supported or contradicted SNVs'
+                             % cfg['profile_min_variants'])
+            ax.text(0, 1, '\n'.join(lines), family='monospace', fontsize=7.5, va='top', transform=ax.transAxes)
+            pdf.savefig(fig)
+            plt.close(fig)
+
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Main
@@ -1222,6 +1421,8 @@ def main(argv=None):
         gs = args.ghet_sample or cell
         if gs not in germline.header.samples:
             sys.exit('walker: sample %s is not in the germline VCF %s' % (gs, args.germline))
+    if args.reference and not os.path.exists(args.reference):
+        sys.exit('walker: reference FASTA %s not found' % args.reference)
     for path in args.phased_vcf or []:
         if not os.path.exists(path):
             sys.exit('walker: phased VCF %s not found' % path)
@@ -1251,6 +1452,8 @@ def main(argv=None):
         'epsilon_min_fragments': args.epsilon_min_fragments, 'epsilon_min_pairs': args.epsilon_min_pairs,
         'epsilon_max_pair_discordance': args.epsilon_max_pair_discordance,
         'qc_ws_low': args.qc_ws_low, 'qc_ws_high': args.qc_ws_high,
+        'reference': os.path.abspath(args.reference) if args.reference else None,
+        'profile_min_fragments': args.profile_min_fragments, 'profile_min_variants': args.profile_min_variants,
     }
 
     # Pass 1: gHet pairs over the whole germline VCF (contigs present in the BAM)

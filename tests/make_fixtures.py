@@ -49,7 +49,7 @@ class Builder:
         self.sam = []
         self.germline = {}      # pos0 -> (ref, alt, gt_normal, gt_cell)
         self.phased = {}        # pos0 -> phased GT of CELL (haplotype 0|haplotype 1)
-        self.somatic = []       # (pos1, ref, alt)
+        self.somatic = []       # (pos1, ref, alt[, filter])
         self.expected = {}
         self.n = 0
 
@@ -221,6 +221,13 @@ class Builder:
         self.same_read_snv('S12', 57501, mut_hap=1, frags=10, mapq_of=mapq_of, n_cis=6, n_trans=0,
                            mapq0_n_trans=2, mapq0_n_cis=8)
 
+        # S13: SNV that failed a SMuRF filter (not a candidate; excluded from the 96-channel profiles)
+        pos0 = 60000
+        self.somatic.append((pos0 + 1, self.ref[pos0], other_base(self.ref[pos0], 2), 'BadQual'))
+        self.expected['S13'] = dict(pos=pos0 + 1, scored=False)
+        self.expected['profiles'] = {'supported': 6, 'contradicted': 1, 'unscored': 2, 'all candidates': 9,
+                                     'non_candidate': 1}
+
         # gHet pairs for epsilon
         minor = usable = total = 0
         for k in range(120):
@@ -264,7 +271,8 @@ class Builder:
         subprocess.run(['samtools', 'index', bam], check=True)
         os.remove(sam)
 
-        header = ['##fileformat=VCFv4.2', '##contig=<ID=%s,length=%d>' % (CONTIG, LENGTH),
+        subprocess.run(['samtools', 'faidx', os.path.join(outdir, 'ref.fa')], check=True)
+        header = ['##fileformat=VCFv4.2', '##FILTER=<ID=BadQual,Description="Failed QUAL">', '##contig=<ID=%s,length=%d>' % (CONTIG, LENGTH),
                   '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
                   '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">']
         germ = os.path.join(outdir, 'germline.vcf')
@@ -279,8 +287,10 @@ class Builder:
         with open(som, 'w') as f:
             f.write('\n'.join(header) + '\n')
             f.write('#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNORMAL\tCELL\n')
-            for pos1, ref, alt in sorted(self.somatic):
-                f.write('%s\t%d\t.\t%s\t%s\t200\tPASS\t.\tGT:AD\t0/0:20,0\t0/1:6,6\n' % (CONTIG, pos1, ref, alt))
+            for rec in sorted(self.somatic):
+                pos1, ref, alt = rec[:3]
+                filt = rec[3] if len(rec) > 3 else 'PASS'
+                f.write('%s\t%d\t.\t%s\t%s\t200\t%s\t.\tGT:AD\t0/0:20,0\t0/1:6,6\n' % (CONTIG, pos1, ref, alt, filt))
         phased = os.path.join(outdir, 'phased.vcf')
         with open(phased, 'w') as f:
             f.write('\n'.join(header[:3]) + '\n')

@@ -49,7 +49,7 @@ supported WS >= 1000, contradicted WS < 1) must be re-derived; about 5 concordan
 - `pysam.VariantFile` instead of PyVCF (unmaintained, does not install with current setuptools); unused dependencies
   removed (pandas, scikit-learn, scipy, numpy as a direct dependency). Requirements: pysam, matplotlib (QC report).
 - Output files written directly (no `walker_tmp/` and shell concatenation); TXT output has a header.
-- New: `--sample`, `--ghet-sample`, `--phased-vcf`, `--min-mapq`, `--min-bq`, `--max-insert`, `--bin-size`, QC TSV/PDF,
+- New: `--reference` (96-channel profiles by Walker class and artefact share of the unscored candidates), `--sample`, `--ghet-sample`, `--phased-vcf`, `--min-mapq`, `--min-bq`, `--max-insert`, `--bin-size`, QC TSV/PDF,
   gHet pair table.
 - Container: Python 3.12, no ENTRYPOINT (Nextflow with Docker/Google Batch), `procps` for Nextflow metrics.
 - Unit and fixture tests (`tests/`).

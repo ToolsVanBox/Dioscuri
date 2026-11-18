@@ -138,7 +138,7 @@ class TestFixtures(unittest.TestCase):
     def test_default_counts(self):
         txt = read_txt(self.run_walker('default') + '.walker.txt')
         for name, e in self.exp.items():
-            if name == 'epsilon':
+            if name in ('epsilon', 'profiles'):
                 continue
             r = self.row(txt, name)
             for key in ('n_cis', 'n_trans', 'n_other', 'fragments', 'mate_only_fragments', 'same_read_fragments',
@@ -213,6 +213,32 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(float(qc['epsilon']), 0.001)
         self.assertTrue(qc['epsilon_status'].startswith('fixed'))
 
+    def test_profiles(self):
+        prefix = self.run_walker('profiles', '--reference', os.path.join(self.fx, 'ref.fa'),
+                                 '--profile-min-variants', '1')
+        qc = read_qc(prefix + '.walker.qc.tsv')
+        e = self.exp['profiles']
+        for cls in ('supported', 'contradicted', 'unscored', 'all candidates'):
+            self.assertEqual(int(qc['profile_n_' + cls.replace(' ', '_')]), e[cls], cls)
+        self.assertEqual(int(qc['profile_snvs_non_candidate']), e['non_candidate'])
+        self.assertEqual(int(qc['profile_snvs_mismatch']), 0)
+        w = float(qc['profile_artefact_share_unscored'])
+        self.assertTrue(0 <= w <= 1)
+        # context of S1 from the reference, pyrimidine convention
+        txt = read_txt(prefix + '.walker.txt')
+        seq = ''.join(l.strip() for l in open(os.path.join(self.fx, 'ref.fa')) if not l.startswith('>'))
+        for name in ('S1', 'S3', 'S10'):
+            r = self.row(txt, name)
+            pos0 = int(r['pos']) - 1
+            tri, ref, alt = seq[pos0 - 1:pos0 + 2], r['ref'], r['alt']
+            if ref in 'AG':
+                comp = str.maketrans('ACGT', 'TGCA')
+                tri, ref, alt = tri.translate(comp)[::-1], ref.translate(comp), alt.translate(comp)
+            self.assertEqual(r['context'], '%s[%s>%s]%s' % (tri[0], ref, alt, tri[2]), name)
+        self.assertEqual(self.row(txt, 'S13')['candidate'], 'no')
+        self.assertEqual(walker.sbs96_context.__name__, 'sbs96_context')
+        self.assertEqual(len(walker.SBS96), 96)
+
     def test_phased_vcf(self):
         prefix = self.run_walker('phased', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
         qc = read_qc(prefix + '.walker.qc.tsv')
@@ -225,7 +251,8 @@ class TestFixtures(unittest.TestCase):
 
     @unittest.skipUnless(HAVE_MPL, 'matplotlib not installed')
     def test_pdf(self):
-        prefix = self.run_walker('pdf', formats=('vcf', 'pdf'))
+        prefix = self.run_walker('pdf', '--reference', os.path.join(self.fx, 'ref.fa'), '--profile-min-variants', '1',
+                                 formats=('vcf', 'pdf'))
         self.assertGreater(os.path.getsize(prefix + '.walker.qc.pdf'), 10_000)
 
     @unittest.skipUnless(HAVE_PYVCF, "Walker 2.2.0 needs the PyVCF API ('vcf' module, e.g. PyVCF3)")
