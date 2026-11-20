@@ -91,6 +91,12 @@ def parse_args(argv=None):
                          'statistical phase; not used for scoring (repeatable, e.g. one per chromosome)')
     io.add_argument('--reference', default=None,
                     help='Reference FASTA (indexed) for the 96-channel SNV profiles in the QC report (optional)')
+    io.add_argument('--signatures', default=None,
+                    help='TSV of reference 96-channel signatures (first column "channel" as A[C>A]A, one column per '
+                         'signature), e.g. proposed PTA artefact signatures, compared with the Walker classes in the QC '
+                         'report (needs --reference)')
+    io.add_argument('--signatures-exclude', action='append', default=None,
+                    help='Signature column to ignore (repeatable), e.g. SBSblood')
     io.add_argument('--bin-size', type=int, default=10_000_000, help='Bin size for parallel processing (default 1e7)')
 
     rd = p.add_argument_group('read selection')
@@ -120,6 +126,9 @@ def parse_args(argv=None):
     sc.add_argument('--epsilon-max-pair-discordance', type=float, default=0.3,
                     help='Pairs with a higher minor-combination fraction are treated as genotype/copy-number errors '
                          'and excluded from the estimate (default 0.3)')
+    sc.add_argument('--artefact-fraction', type=float, default=0.5,
+                    help='Fraction of the mutated haplotype\'s copies carrying an artefact under the artefact model '
+                         '(default 0.5, LiRA\'s expectation for lesion-derived artefacts)')
     sc.add_argument('--no-ghet-pooling', action='store_true',
                     help='Score as the mean of per-gHet scores instead of pooling fragments per haplotype block '
                          '(read-backed phase, blocks joined by --phased-vcf)')
@@ -159,6 +168,8 @@ def parse_args(argv=None):
             p.error("--epsilon must be 'auto' or a number")
         if not 0 < args.epsilon < 0.5:
             p.error('--epsilon must be between 0 and 0.5')
+    if not 0 < args.artefact_fraction < 1:
+        p.error('--artefact-fraction must be between 0 and 1')
     if not 0 < args.epsilon_fixed < 0.5:
         p.error('--epsilon-fixed must be between 0 and 0.5')
     if args.threads < 1 or args.bin_size < 1 or args.epsilon_stride < 1:
@@ -180,13 +191,34 @@ def phred_not_fp(lp_cis, lp_trans, lp_fp):
     return ws if ws > 0 else 0.0
 
 
-def ws_symmetric(n_cis, n_trans, eps):
-    """Walker 3 score of one gHet from fragment counts and the background discordance eps."""
-    l_err, l_ok, l_half = math.log10(eps), math.log10(1.0 - eps), math.log10(0.5)
-    lp_cis = n_trans * l_err + n_cis * l_ok
-    lp_trans = n_cis * l_err + n_trans * l_ok
-    lp_fp = (n_cis + n_trans) * l_half
-    return phred_not_fp(lp_cis, lp_trans, lp_fp)
+def ws_haplotype(a0, r0, a1, r1, eps, phi=0.5):
+    """
+    Walker 3 score of one haplotype block (or one gHet, its two alleles = the two haplotypes) from the fragments per
+    haplotype: a = somatic ALT, r = somatic REF. Four models with equal priors, for each orientation (haplotype h
+    mutated, the other not):
+        true h     : ALT on h at 1 - eps, REF on h at eps
+        artefact h : ALT on h at phi (the fraction of h's copies carrying the artefact), REF at 1 - phi
+    and in both the other haplotype carries ALT at eps only. The other haplotype's fragments are therefore equally
+    likely under both models of an orientation and carry no evidence (as in LiRA, where only the mutated haplotype's
+    reads count: composite coverage = its ALT reads, discordant = its REF reads).
+    WS = -10 log10 P(artefact | data).
+    """
+    l_err, l_ok = math.log10(eps), math.log10(1.0 - eps)
+    l_phi, l_nphi = math.log10(phi), math.log10(1.0 - phi)
+    lt, lf = [], []
+    for am, rm, ao, ro in ((a0, r0, a1, r1), (a1, r1, a0, r0)):
+        other = ao * l_err + ro * l_ok
+        lt.append(am * l_ok + rm * l_err + other)
+        lf.append(am * l_phi + rm * l_nphi + other)
+    ws = -10.0 * (log10_sum_exp(lf) - log10_sum_exp(lt + lf))
+    return ws if ws > 0 else 0.0
+
+
+def mutated_haplotype(a0, r0, a1, r1):
+    """(ALT, REF) on the haplotype carrying the variant (more ALT; tie: fewer REF) and (ALT, REF) on the other."""
+    if (a1, -r1) > (a0, -r0):
+        return (a1, r1), (a0, r0)
+    return (a0, r0), (a1, r1)
 
 
 def ws_legacy(w_cis, w_trans):
@@ -737,34 +769,40 @@ def score_variant(var, cell, ghets, eps, phase=None):
                 if gpos in carrier_obs:
                     same_read_frags.add(qname)
 
+    phi = CFG['artefact_fraction']
     scores, scores_fixed = [], []
-    n_cis = n_trans = n_other = n_minor = 0
+    n_cis = n_trans = n_other = g_alt = g_ref = 0
     details = []
+    composite = None
     for gpos0, c in per_ghet.items():
         n_cis += c['n_cis']
         n_trans += c['n_trans']
         n_other += c['n_other']
-        informative = c['n_cis'] + c['n_trans'] > 0
+        # the gHet's REF allele = haplotype 0, its ALT allele = haplotype 1
+        informative = c['Ra'] + c['Aa'] > 0
         if informative:
-            n_minor += min(c['n_cis'], c['n_trans'])
+            (ma, mr), _ = mutated_haplotype(c['Ra'], c['Rr'], c['Aa'], c['Ar'])
+            g_alt += ma
+            g_ref += mr
         if CFG['legacy_scoring']:
             s = ws_legacy(c['w_cis'], c['w_trans'])
             scores.append(s)
             scores_fixed.append(s)
         elif informative:
-            s = ws_symmetric(c['n_cis'], c['n_trans'], eps)
+            s = ws_haplotype(c['Ra'], c['Rr'], c['Aa'], c['Ar'], eps, phi)
             scores.append(s)
-            scores_fixed.append(ws_symmetric(c['n_cis'], c['n_trans'], CFG['epsilon_fixed']))
+            scores_fixed.append(ws_haplotype(c['Ra'], c['Rr'], c['Aa'], c['Ar'], CFG['epsilon_fixed'], phi))
         else:
             s = None
-        details.append('%d:%d/%d/%d:%s' % (gpos0 + 1, c['n_cis'], c['n_trans'], c['n_other'],
-                                           '.' if s is None else '%.4g' % s))
-    # LiRA composite coverage: for a variant without any discordant fragment, the maximum over its gHets of the
-    # fragments that carry the ALT allele with the gHet allele of the mutated haplotype
-    composite = None
-    if n_cis + n_trans > 0 and n_minor == 0:
-        composite = max((c['Aa'] if c['n_cis'] else c['Ra']) for c in per_ghet.values()
-                        if c['n_cis'] + c['n_trans'] > 0)
+        details.append('%d:Ra%d,Rr%d,Aa%d,Ar%d,o%d:%s' % (gpos0 + 1, c['Ra'], c['Rr'], c['Aa'], c['Ar'], c['n_other'],
+                                                        '.' if s is None else '%.4g' % s))
+        # LiRA composite coverage (compare step, process.data): per gHet the orientation with more ALT fragments
+        # (cis: gHet ALT, trans: gHet REF); concordant = ALT fragments on that haplotype, discordant = REF fragments on
+        # it; the candidate's composite coverage = the maximum over its discordance-free gHets
+        if c['Aa'] != c['Ra']:
+            conc, disc = (c['Aa'], c['Ar']) if c['Aa'] > c['Ra'] else (c['Ra'], c['Rr'])
+            if disc == 0 and conc > 0:
+                composite = conc if composite is None else max(composite, conc)
 
     # Haplotype-level pooling: every fragment counted once per haplotype block (read-backed phase, blocks joined by
     # the phased VCF); the score is the mean over informative blocks
@@ -776,7 +814,7 @@ def score_variant(var, cell, ghets, eps, phase=None):
         assign, read_blocks = haplotype_blocks(
             [g[0] for g in candidates], units, phase or {}, {g[0]: (g[1], g[2]) for g in candidates},
             CFG['epsilon_max_pair_discordance'])
-        linked = [g for g in per_ghet if per_ghet[g]['n_cis'] + per_ghet[g]['n_trans'] > 0]
+        linked = [g for g in per_ghet if per_ghet[g]['Ra'] + per_ghet[g]['Aa'] > 0]
         n_read_blocks = len({read_blocks[g][0] for g in linked})
         n_joined = len({read_blocks[g][0] for g in linked if assign[g][0] == 'phased'})
         for _, s_cls, gal in evidence:
@@ -792,16 +830,15 @@ def score_variant(var, cell, ghets, eps, phase=None):
                 else:
                     b['h%d%s' % (hs.pop(), s_cls)] += 1
     pooled, pooled_fixed = [], []
-    p_cis = p_trans = p_other = p_minor = 0
+    m_alt = m_ref = o_alt = o_ref = p_other = 0
     for b in blocks.values():
-        bc, bt = b['h0r'] + b['h1a'], b['h0a'] + b['h1r']
-        p_cis += bc
-        p_trans += bt
         p_other += b['other']
-        if bc + bt:
-            p_minor += min(bc, bt)
-            pooled.append(ws_symmetric(bc, bt, eps))
-            pooled_fixed.append(ws_symmetric(bc, bt, CFG['epsilon_fixed']))
+        if b['h0a'] + b['h1a'] == 0:
+            continue                # no ALT fragment linked: no evidence either way
+        (ma, mr), (oa, orf) = mutated_haplotype(b['h0a'], b['h0r'], b['h1a'], b['h1r'])
+        m_alt, m_ref, o_alt, o_ref = m_alt + ma, m_ref + mr, o_alt + oa, o_ref + orf
+        pooled.append(ws_haplotype(b['h0a'], b['h0r'], b['h1a'], b['h1r'], eps, phi))
+        pooled_fixed.append(ws_haplotype(b['h0a'], b['h0r'], b['h1a'], b['h1r'], CFG['epsilon_fixed'], phi))
     ghet_mean = statistics.mean(scores) if scores else None
     ghet_mean_fixed = statistics.mean(scores_fixed) if scores_fixed else None
     use_pooled = CFG['ghet_pooling'] and not CFG['legacy_scoring']
@@ -811,16 +848,18 @@ def score_variant(var, cell, ghets, eps, phase=None):
         'WS_fixed': (statistics.mean(pooled_fixed) if pooled_fixed else None) if use_pooled else ghet_mean_fixed,
         'WS_ghet_mean': ghet_mean,
         'WS_min': min(scores) if scores else None,
-        'haplotype_blocks': sum(1 for b in blocks.values() if b['h0r'] + b['h0a'] + b['h1r'] + b['h1a']),
+        'haplotype_blocks': len(pooled),
         'read_backed_blocks': n_read_blocks, 'blocks_joined_by_phase': n_joined,
-        'pooled_cis': p_cis, 'pooled_trans': p_trans, 'pooled_other': p_other,
+        'mut_hap_alt': m_alt, 'mut_hap_ref': m_ref, 'other_hap_alt': o_alt, 'other_hap_ref': o_ref,
+        'pooled_other': p_other,
         'ghets_linked': len(per_ghet),
-        'ghets_informative': sum(1 for c in per_ghet.values() if c['n_cis'] + c['n_trans'] > 0),
+        'ghets_informative': sum(1 for c in per_ghet.values() if c['Ra'] + c['Aa'] > 0),
         'fragments': len(inf_frags), 'same_read_fragments': len(same_read_frags),
         'mate_only_fragments': len(inf_frags - same_read_frags),
         'n_cis': n_cis, 'n_trans': n_trans, 'n_other': n_other,
-        'discordant_fraction': ((p_minor / (p_cis + p_trans) if p_cis + p_trans else None) if use_pooled
-                                else (n_minor / (n_cis + n_trans) if n_cis + n_trans else None)),
+        # REF fragments on the mutated haplotype / all fragments on it (LiRA's discordant reads)
+        'discordant_fraction': ((m_ref / (m_alt + m_ref) if m_alt + m_ref else None) if use_pooled
+                                else (g_ref / (g_alt + g_ref) if g_alt + g_ref else None)),
         'details': ';'.join(details) if details else '.',
     })
     return result
@@ -991,17 +1030,19 @@ def rate_interval(m, p):
             gamma_quantile(m + 0.5, 1.959964) / p)
 
 
-def fit_error_plus_true(cs, m, pw):
+def fit_error_plus_true(cs, m, pw, p_fixed=None):
     """
     Poisson ML fit of M_c ~ P_c * (K p^(c-2) + T) (LiRA eq. 2: decaying error component plus a constant true rate);
-    grid over p, EM for K and T. Returns (T, K, p, log-likelihood) or None.
+    grid over p (or p fixed, e.g. 0.5 as in LiRA's code), EM for K and T. Returns (T, K, p, log-likelihood) or None.
+    With the haplotype-specific model the error component decays with the artefact fraction phi (an artefact on
+    half of a haplotype's copies shows c ALT fragments and no REF with probability 0.5^c), so the free p estimates
+    the typical artefact fraction.
     """
     data = [(c, mm, pp) for c, mm, pp in zip(cs, m, pw) if pp > 0]
     if len(data) < 3 or sum(mm for _, mm, _ in data) == 0:
         return None
     best = None
-    for i in range(1, 100):
-        p = i / 100
+    for p in ([p_fixed] if p_fixed else [i / 100 for i in range(1, 100)]):
         a = [pp * p ** (c - 2) for c, _, pp in data]
         b = [pp for _, _, pp in data]
         K = T = sum(mm for _, mm, _ in data) / (sum(a) + sum(b))
@@ -1021,8 +1062,30 @@ def fit_error_plus_true(cs, m, pw):
     return best
 
 
-def estimate_burden(cfg, cell, rows, power_hist, block_info, eps):
-    """Rates per composite coverage c, the LiRA fit and a pooled rate over c >= burden_min_c."""
+def empirical_dc(pair_rows, cfg, eps, cs):
+    """
+    d_c = P(a true variant with c fragments on its haplotype shows >= 1 discordant fragment), LiRA-style from gHet pairs:
+    the share of usable pairs with c concordant fragments that have any minor-combination fragment. Where fewer than
+    20 pairs have that c: the model 1 - (1 - eps)^c. Returns {c: (d_c, 'empirical' / 'model')}.
+    """
+    cap = cfg['burden_max_c']
+    obs = collections.defaultdict(lambda: [0, 0])
+    for row in pair_rows:
+        status, total, minor, _ = classify_pair(row, cfg)
+        if status != 'usable':
+            continue
+        o = obs[min(total - minor, cap)]
+        o[0] += int(minor > 0)
+        o[1] += 1
+    out = {}
+    for c in cs:
+        k, n = obs.get(c, (0, 0))
+        out[c] = (k / n, 'empirical') if n >= 20 and k < n else (1 - (1 - eps) ** c, 'model')
+    return out
+
+
+def estimate_burden(cfg, cell, rows, power_hist, block_info, eps, pair_rows=()):
+    """Rates per composite coverage c, the LiRA fit (p free and p = 0.5) and a pooled rate over c >= burden_min_c."""
     n_blocks, sampled_bp, autosomal_bp = block_info
     scale = autosomal_bp / sampled_bp if sampled_bp else float('nan')
     cap = cfg['burden_max_c']
@@ -1032,25 +1095,27 @@ def estimate_burden(cfg, cell, rows, power_hist, block_info, eps):
                 and r['composite_c'] >= 2):
             m[min(r['composite_c'], cap)] += 1
     cs = list(range(2, cap + 1))
-    # power lost because noise puts a discordant fragment on a true variant (LiRA's d_c): a variant with c fragments
-    # on the mutated haplotype has about 2c linked fragments; each is discordant with probability epsilon
-    d = {c: 1 - (1 - eps) ** (2 * c) for c in cs}
+    # power lost because noise puts a discordant fragment on a true variant (LiRA's d_c, from gHet pairs)
+    dc = empirical_dc(pair_rows, cfg, eps, cs)
     table = []
     for c in cs:
-        p_adj = power_hist.get(c, 0) * scale * (1 - d[c])
+        d, source = dc[c]
+        p_adj = power_hist.get(c, 0) * scale * (1 - d)
         r, lo, hi = rate_interval(m[c], p_adj)
-        table.append({'c': c, 'M': m[c], 'P_sampled': power_hist.get(c, 0), 'P_adjusted': p_adj, 'd': d[c],
-                      'rate': r, 'rate_low': lo, 'rate_high': hi})
+        table.append({'c': c, 'M': m[c], 'P_sampled': power_hist.get(c, 0), 'P_adjusted': p_adj, 'd': d,
+                      'd_source': source, 'rate': r, 'rate_low': lo, 'rate_high': hi})
     fit = fit_error_plus_true(cs, [t['M'] for t in table], [t['P_adjusted'] for t in table])
+    fit05 = fit_error_plus_true(cs, [t['M'] for t in table], [t['P_adjusted'] for t in table], p_fixed=0.5)
     sel = [t for t in table if t['c'] >= cfg['burden_min_c']]
     pooled = rate_interval(sum(t['M'] for t in sel), sum(t['P_adjusted'] for t in sel))
     diploid = 2 * autosomal_bp
     powered = sum(v for c, v in power_hist.items() if c >= 2)
     return {
-        'table': table, 'fit': fit, 'pooled': pooled, 'blocks': n_blocks, 'sampled_bp': sampled_bp,
+        'table': table, 'fit': fit, 'fit05': fit05, 'pooled': pooled, 'blocks': n_blocks, 'sampled_bp': sampled_bp,
         'autosomal_bp': autosomal_bp, 'powered_fraction': powered / (2 * sampled_bp) if sampled_bp else float('nan'),
         'variants_with_c': sum(m.values()),
         'burden_fit': fit[0] * diploid if fit else float('nan'),
+        'burden_fit05': fit05[0] * diploid if fit05 else float('nan'),
         'burden_pooled': pooled[0] * diploid, 'burden_pooled_low': pooled[1] * diploid,
         'burden_pooled_high': pooled[2] * diploid,
     }
@@ -1111,8 +1176,8 @@ def contig_order(vcf_path, header):
 # Output
 # ---------------------------------------------------------------------------------------------------------------------
 TXT_COLUMNS = ['sample', 'chrom', 'pos', 'ref', 'alt', 'type', 'WS', 'WS_ghet_mean', 'WS_min', 'WS_fixed_epsilon',
-               'haplotype_blocks', 'read_backed_blocks', 'blocks_joined_by_phase', 'pooled_cis', 'pooled_trans',
-               'pooled_other', 'ghets_in_window',
+               'haplotype_blocks', 'read_backed_blocks', 'blocks_joined_by_phase', 'mut_hap_alt', 'mut_hap_ref',
+               'other_hap_alt', 'other_hap_ref', 'pooled_other', 'ghets_in_window',
                'ghets_linked', 'ghets_informative', 'fragments', 'same_read_fragments', 'mate_only_fragments', 'n_cis',
                'n_trans', 'n_other', 'discordant_fraction', 'composite_c', 'nearest_ghet_bp', 'vaf', 'candidate', 'context',
                'ghets']
@@ -1140,7 +1205,8 @@ def add_header_lines(header, cfg, eps_res):
         ('WSN', '1', 'Integer', 'Walker: number of informative gHets'),
         ('WSB', '1', 'Integer', 'Walker: number of informative haplotype blocks (WS = mean over blocks)'),
         ('WSF', '1', 'Integer', 'Walker: number of informative fragments (read pairs)'),
-        ('WSD', '1', 'Float', 'Walker: discordant fraction (minority combination over cis+trans, pooled over gHets)'),
+        ('WSD', '1', 'Float', 'Walker: discordant fraction (REF fragments on the mutated haplotype / all fragments on '
+                              'it)'),
     ]
     for fid, num, typ, desc in defs:
         if fid in header.formats:
@@ -1187,8 +1253,9 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
                     txt_out.write('\t'.join([cell, chrom, str(rec.pos), rec.ref, alt, res['kind'], fmt(res['WS']),
                                              fmt(res['WS_ghet_mean']), fmt(res['WS_min']), fmt(res['WS_fixed']),
                                              fmt(res['haplotype_blocks']), fmt(res['read_backed_blocks']),
-                                             fmt(res['blocks_joined_by_phase']), fmt(res['pooled_cis']),
-                                             fmt(res['pooled_trans']), fmt(res['pooled_other']),
+                                             fmt(res['blocks_joined_by_phase']), fmt(res['mut_hap_alt']),
+                                             fmt(res['mut_hap_ref']), fmt(res['other_hap_alt']),
+                                             fmt(res['other_hap_ref']), fmt(res['pooled_other']),
                                              fmt(res['ghets_in_window']),
                                              fmt(res['ghets_linked']), fmt(res['ghets_informative']),
                                              fmt(res['fragments']), fmt(res['same_read_fragments']),
@@ -1259,6 +1326,28 @@ def artefact_share(target, artefact, real):
     return w, cosine(target, fit)
 
 
+def load_signatures(path, exclude):
+    """[(name, normalised 96-channel profile in SBS96 order)] from a TSV with a 'channel' column."""
+    with open(path, encoding='utf-8') as f:
+        header = f.readline().rstrip('\n').split('\t')
+        rows = {}
+        for line in f:
+            fields = line.rstrip('\n').split('\t')
+            if len(fields) == len(header) and fields[0]:
+                rows[fields[0]] = fields[1:]
+    missing = [c for c in SBS96 if c not in rows]
+    if missing:
+        sys.exit('walker: %s lacks %d of the 96 channels (e.g. %s)' % (path, len(missing), missing[0]))
+    out = []
+    for j, name in enumerate(header[1:]):
+        if name in (exclude or []):
+            continue
+        prof = normalise([max(0.0, float(rows[c][j])) for c in SBS96])
+        if prof is not None:
+            out.append((name, prof))
+    return out
+
+
 def profile_summary(cfg, rows):
     """96-channel counts per class for candidate SNVs with a context; per-cell and fixed-epsilon classes."""
     idx = {c: i for i, c in enumerate(SBS96)}
@@ -1298,6 +1387,14 @@ def profile_summary(cfg, rows):
         w, fit = artefact_share(prof[target], prof['contradicted'], prof['supported']) if enough else (
             float('nan'), float('nan'))
         out['share_' + target] = (w, fit)
+    # reference signatures: cosine with each class; artefact share of the unscored candidates with the signature as
+    # the artefact profile (needs enough supported SNVs only)
+    out['signatures'] = []
+    for name, sig in cfg.get('signatures') or []:
+        cos = {cls: cosine(prof[cls], sig) for cls in PROFILE_CLASSES}
+        share = (artefact_share(prof['unscored'], sig, prof['supported'])
+                 if out['n']['supported'] >= cfg['profile_min_variants'] else (float('nan'), float('nan')))
+        out['signatures'].append((name, sig, cos, share))
     return out
 
 
@@ -1331,6 +1428,11 @@ def qc_metrics(cfg, cell, rows, eps):
             key = target.replace(' ', '_')
             m['profile_artefact_share_%s' % key] = w
             m['profile_artefact_share_%s_fit_cosine' % key] = fit
+        for name, _, cos, (w, fit) in ps['signatures']:
+            for cls, v in cos.items():
+                m['signature_cosine_%s_%s' % (name, cls.replace(' ', '_'))] = v
+            m['signature_artefact_share_unscored_%s' % name] = w
+            m['signature_artefact_share_unscored_%s_fit_cosine' % name] = fit
     for kind in ('all', 'SNV', 'indel'):
         sel = [r for _, _, r in rows if kind == 'all' or r['kind'] == kind]
         scored = [r for r in sel if r['WS'] is not None]
@@ -1535,16 +1637,17 @@ def write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res, burden=None):
             ax.set_title('class changes (rows: fixed epsilon, columns: per-cell epsilon)', fontsize=9)
             ax = axes[1][0]
             ns = list(range(1, 31))
+            phi = cfg['artefact_fraction']
             for k_disc, col in ((0, '#1b9e77'), (1, '#d95f02'), (2, '#7570b3')):
-                ax.plot(ns, [log1p10(ws_symmetric(n, k_disc, e_cell)) for n in ns], color=col,
-                        label='%d discordant, per-cell' % k_disc)
-                ax.plot(ns, [log1p10(ws_symmetric(n, k_disc, e_fix)) for n in ns], color=col, ls=':',
-                        label='%d discordant, fixed' % k_disc)
+                ax.plot(ns, [log1p10(ws_haplotype(n, k_disc, 0, 0, e_cell, phi)) for n in ns], color=col,
+                        label='%d REF, per-cell' % k_disc)
+                ax.plot(ns, [log1p10(ws_haplotype(n, k_disc, 0, 0, e_fix, phi)) for n in ns], color=col, ls=':',
+                        label='%d REF, fixed' % k_disc)
             thresholds(ax, 'y')
-            ax.set_xlabel('concordant fragments at one gHet')
+            ax.set_xlabel('ALT fragments on the mutated haplotype (one block)')
             ax.set_ylabel('log10(1 + WS)')
             ax.legend(fontsize=6.5)
-            ax.set_title('score as a function of the evidence (symmetric model)', fontsize=9)
+            ax.set_title('score vs evidence on the mutated haplotype (REF = discordant)', fontsize=9)
             ax = axes[1][1]
             if scored:
                 hb = [i / 10 for i in range(0, int(10 * max(log1p10(max(r['WS'] for r in scored)),
@@ -1680,6 +1783,8 @@ def write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res, burden=None):
             # Page 6: 96-channel profiles of the candidate SNVs by Walker class; page 7: burden
             if cfg['reference']:
                 profile_page(pdf, plt, cfg, cell, rows, empty, fmt)
+                if cfg.get('signatures'):
+                    signature_page(pdf, plt, cfg, cell, rows)
             if burden and cell in burden:
                 burden_page(pdf, plt, cfg, cell, burden[cell])
 
@@ -1699,8 +1804,13 @@ def burden_page(pdf, plt, cfg, cell, b):
         if b['fit']:
             T, K, p, _ = b['fit']
             ax.plot(cs, [(K * p ** (c - 2) + T) * to_gbp for c in cs], color='#d95f02',
-                    label='fit K p^(c-2) + T')
-            ax.axhline(T * to_gbp, color='#d95f02', ls='--', label='T (true rate)')
+                    label='fit K p^(c-2) + T (p = %.2f)' % p)
+            ax.axhline(T * to_gbp, color='#d95f02', ls='--', label='T (p free)')
+        if b['fit05']:
+            T5, K5, _, _ = b['fit05']
+            ax.plot(cs, [(K5 * 0.5 ** (c - 2) + T5) * to_gbp for c in cs], color='#7570b3',
+                    label='fit with p = 0.5 (LiRA code)')
+            ax.axhline(T5 * to_gbp, color='#7570b3', ls='--', label='T (p = 0.5)')
         pr = b['pooled']
         ax.axhline(pr[0] * to_gbp, color='#1b9e77', ls=':', label='pooled c >= %d' % cfg['burden_min_c'])
         ax.set_yscale('symlog', linthresh=1)
@@ -1717,18 +1827,60 @@ def burden_page(pdf, plt, cfg, cell, b):
              'powered position-haplotypes (c >= 2): %s' % fmt(b['powered_fraction'], 3),
              'discordance-free candidate SNVs with c >= 2: %d' % b['variants_with_c'], '',
              'autosomal SNVs per diploid genome:',
-             '  fit (T x 2 x autosomal bp): %s' % fmt(b['burden_fit'], 4),
+             '  fit, p free (T x 2 x autosomal bp): %s  [p = %s]' % (
+                 fmt(b['burden_fit'], 4), fmt(b['fit'][2], 2) if b['fit'] else 'NA'),
+             '  fit, p = 0.5 (LiRA code): %s' % fmt(b['burden_fit05'], 4),
              '  pooled c >= %d: %s (95%% %s - %s)' % (cfg['burden_min_c'], fmt(b['burden_pooled'], 4),
                                                    fmt(b['burden_pooled_low'], 4), fmt(b['burden_pooled_high'], 4)),
-             '', '%3s %5s %12s %12s %6s' % ('c', 'M_c', 'P_sampled', 'P_adjusted', 'd_c')]
+             '', '%3s %5s %12s %12s %6s %s' % ('c', 'M_c', 'P_sampled', 'P_adjusted', 'd_c', 'source')]
     for t in b['table']:
         if t['P_sampled'] or t['M']:
-            lines.append('%3d %5d %12d %12.4g %6.3f' % (t['c'], t['M'], t['P_sampled'], t['P_adjusted'], t['d']))
-    lines += ['', 'Rate among the candidate SNVs that reach Walker: upstream',
+            lines.append('%3d %5d %12d %12.4g %6.3f %s' % (t['c'], t['M'], t['P_sampled'], t['P_adjusted'], t['d'],
+                                                         t['d_source']))
+    lines += ['', 'free p ~ typical artefact fraction on the haplotype;',
+              'p near 0.5 and similar T = robust estimate.',
+              '', 'Rate among the candidate SNVs that reach Walker: upstream',
               'losses (QUAL, GQ, VAF, min ALT reads) are not included,',
               'so this is a lower bound on the true burden.']
     ax.text(0, 1, '\n'.join(lines), family='monospace', fontsize=7.5, va='top', transform=ax.transAxes)
     fig.tight_layout(rect=(0, 0, 1, 0.95))
+    pdf.savefig(fig)
+    plt.close(fig)
+
+
+TYPE_COLOURS = ['#03BCEE', '#010101', '#E32926', '#CAC9C9', '#A1CE63', '#EBC6C4']
+
+
+def signature_page(pdf, plt, cfg, cell, rows):
+    """QC page: reference (PTA artefact) signatures next to the Walker classes: profiles, cosine table, shares."""
+    ps = profile_summary(cfg, rows)
+    sigs = ps['signatures']
+    nrow = (len(sigs) + 1) // 2
+    fig = plt.figure(figsize=(11.69, 8.27))
+    fig.suptitle('%s - Walker classes vs reference signatures (%s)' % (cell, os.path.basename(cfg['signatures_path'])),
+                 fontsize=12)
+    gs = fig.add_gridspec(nrow + 1, 2, height_ratios=[1] * nrow + [1.3], hspace=0.6, wspace=0.12)
+    for i, (name, sig, _, _) in enumerate(sigs):
+        ax = fig.add_subplot(gs[i // 2, i % 2])
+        ax.bar(range(96), sig, color=[TYPE_COLOURS[j // 16] for j in range(96)], width=0.8)
+        ax.set_xlim(-0.6, 95.6)
+        ax.set_xticks([])
+        ax.tick_params(axis='y', labelsize=6)
+        ax.set_title(name, fontsize=8, loc='left')
+    ax = fig.add_subplot(gs[nrow, :])
+    ax.axis('off')
+    classes = list(PROFILE_CLASSES)
+    lines = ['cosine similarity (rows: signatures; columns: Walker classes of the candidate SNVs, n in brackets)', '',
+             '%-18s' % '' + ''.join('%20s' % ('%s (%d)' % (c.replace('all candidates', 'all'), ps['n'][c]))
+                                    for c in classes) + '%14s %10s' % ('share unsc.', 'fit cos')]
+    for name, _, cos, (w, fit) in sigs:
+        lines.append('%-18s' % name[:18] + ''.join('%20s' % fmt(cos[c], 3) for c in classes)
+                     + '%14s %10s' % (fmt(w, 3), fmt(fit, 3)))
+    lines += ['', 'Expected if Walker separates artefacts from true mutations: contradicted similar to the PTA signatures, '
+                  'supported not.',
+              'share unsc. = least-squares w with unscored ~ w x signature + (1-w) x supported (indicative; compare with '
+              'the contradicted-based share on the previous page).']
+    ax.text(0, 1, '\n'.join(lines), family='monospace', fontsize=7.5, va='top', transform=ax.transAxes)
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -1819,6 +1971,11 @@ def main(argv=None):
             sys.exit('walker: sample %s is not in the germline VCF %s' % (gs, args.germline))
     if args.reference and not os.path.exists(args.reference):
         sys.exit('walker: reference FASTA %s not found' % args.reference)
+    signatures = []
+    if args.signatures:
+        if not os.path.exists(args.signatures):
+            sys.exit('walker: signatures file %s not found' % args.signatures)
+        signatures = load_signatures(args.signatures, args.signatures_exclude)
     for path in args.phased_vcf or []:
         if not os.path.exists(path):
             sys.exit('walker: phased VCF %s not found' % path)
@@ -1843,7 +2000,9 @@ def main(argv=None):
         'phased_vcfs': [os.path.abspath(p) for p in (args.phased_vcf or [])],
         'min_mapq': args.min_mapq, 'min_bq': args.min_bq, 'max_insert': args.max_insert,
         'mate_linkage': not args.no_mate_linkage, 'include_improper_pairs': args.include_improper_pairs,
-        'legacy_scoring': args.legacy_scoring, 'ghet_pooling': not args.no_ghet_pooling, 'epsilon': args.epsilon, 'epsilon_fixed': args.epsilon_fixed,
+        'legacy_scoring': args.legacy_scoring, 'ghet_pooling': not args.no_ghet_pooling,
+        'artefact_fraction': args.artefact_fraction,
+        'signatures': signatures, 'signatures_path': args.signatures, 'epsilon': args.epsilon, 'epsilon_fixed': args.epsilon_fixed,
         'epsilon_min': args.epsilon_min, 'epsilon_max': args.epsilon_max, 'epsilon_stride': args.epsilon_stride,
         'epsilon_min_fragments': args.epsilon_min_fragments, 'epsilon_min_pairs': args.epsilon_min_pairs,
         'epsilon_max_pair_discordance': args.epsilon_max_pair_discordance,
@@ -1884,7 +2043,8 @@ def main(argv=None):
                 power[cell].update(hist)
         info = (len(blocks), len(blocks) * args.burden_block_size, autosomal_bp)
         for cell in cells:
-            burden[cell] = estimate_burden(cfg, cell, qc_rows[cell], power[cell], info, cfg['epsilon_by_cell'][cell])
+            burden[cell] = estimate_burden(cfg, cell, qc_rows[cell], power[cell], info, cfg['epsilon_by_cell'][cell],
+                                           pair_rows[cell])
             b = burden[cell]
             m = metrics[cell]
             m['burden_blocks'] = b['blocks']
@@ -1896,6 +2056,9 @@ def main(argv=None):
             m['burden_fit_K'] = b['fit'][1] if b['fit'] else float('nan')
             m['burden_fit_p'] = b['fit'][2] if b['fit'] else float('nan')
             m['burden_snvs_fit'] = b['burden_fit']
+            m['burden_rate_fit_p05_per_bp'] = b['fit05'][0] if b['fit05'] else float('nan')
+            m['burden_snvs_fit_p05'] = b['burden_fit05']
+            m['burden_dc_empirical_c'] = ','.join(str(t['c']) for t in b['table'] if t['d_source'] == 'empirical')
             m['burden_rate_pooled_per_bp'] = b['pooled'][0]
             m['burden_snvs_pooled'] = b['burden_pooled']
             m['burden_snvs_pooled_low'] = b['burden_pooled_low']
@@ -1904,11 +2067,12 @@ def main(argv=None):
                              % (cell, fmt(b['burden_fit'], 4), args.burden_min_c, fmt(b['burden_pooled'], 4)))
         if 'txt' in args.format:
             with open(args.output + '.walker.burden.txt', 'w', encoding='utf-8') as out:
-                out.write('sample\tc\tM\tP_sampled\tP_adjusted\td\trate\trate_low\trate_high\n')
+                out.write('sample\tc\tM\tP_sampled\tP_adjusted\td\td_source\trate\trate_low\trate_high\n')
                 for cell in cells:
                     for t in burden[cell]['table']:
                         out.write('\t'.join([cell] + [fmt(t[k]) for k in ('c', 'M', 'P_sampled', 'P_adjusted', 'd',
-                                                                          'rate', 'rate_low', 'rate_high')]) + '\n')
+                                                                          'd_source', 'rate', 'rate_low',
+                                                                          'rate_high')]) + '\n')
     write_qc_tsv(cfg, metrics)
     if 'pdf' in args.format:
         write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res, burden)

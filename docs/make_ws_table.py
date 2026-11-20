@@ -4,8 +4,9 @@ Tables of the Walker score (WS) for a given linked-read evidence, as a PDF.
 
     python3 docs/make_ws_table.py [out.pdf]        (needs matplotlib; imports walker.py for the scoring functions)
 
-Pages 1-3: Walker 3.0.0, one haplotype block, n concordant and k discordant fragments, for three background
-discordance values epsilon. Page 4: Walker 2.2.0 for the same reads (base quality 37 at both sites, i.e. 74 per read),
+Pages 1-3: Walker 3.0.0, one haplotype block, n ALT and k REF fragments on the mutated haplotype (the other
+haplotype's fragments carry no evidence and do not change the score), for three background discordance values
+epsilon; artefact model: ALT on half of the haplotype's copies. Page 4: Walker 2.2.0 for the same reads (base quality 37 at both sites, i.e. 74 per read),
 in both orientations, to show the asymmetry that 3.0.0 removes.
 """
 import os
@@ -69,8 +70,8 @@ def table_page(pdf, title, subtitle, value):
                   bbox=[0.08, 0.08, 0.9, 0.82])
     tb.auto_set_font_size(False)
     tb.set_fontsize(8.5)
-    ax.text(0.0, 0.905, 'n concordant\nfragments', transform=ax.transAxes, fontsize=8, va='bottom')
-    ax.text(0.53, 0.915, 'k discordant fragments', transform=ax.transAxes, fontsize=8, ha='center')
+    ax.text(0.0, 0.905, 'n ALT fragments\n(mutated hap.)', transform=ax.transAxes, fontsize=8, va='bottom')
+    ax.text(0.53, 0.915, 'k REF fragments on the mutated haplotype (discordant)', transform=ax.transAxes, fontsize=8, ha='center')
     handles = [plt.Rectangle((0, 0), 1, 1, color=COLOURS[c]) for c in ('contradicted', 'intermediate', 'supported')]
     ax.legend(handles, ['contradicted (WS < %g)' % LOW, 'intermediate', 'supported (WS >= %g)' % HIGH],
               loc='lower center', ncol=3, fontsize=8, frameon=False, bbox_to_anchor=(0.53, 0.02))
@@ -84,15 +85,15 @@ def main(out):
                           (0.03, 'a noisy cell')):
             table_page(
                 pdf, 'Walker 3.0.0 score, epsilon = %g (%s)' % (eps, note),
-                'One haplotype block: n concordant fragments (the majority combination), k discordant (the minority).\n'
-                'WS = -10 log10 P(artefact model), equal priors; identical for cis and trans orientation.\n'
-                'A candidate\'s WS is the mean over its blocks. k > n is the same as n and k swapped (-).',
-                lambda n, k, e=eps: walker.ws_symmetric(n, k, e) if k <= n else None)
+                'One haplotype block, mutated haplotype: n ALT fragments (concordant), k REF fragments (discordant).\n'
+                'Fragments of the other haplotype do not change WS. Artefact model: ALT on half of the copies.\n'
+                'WS = -10 log10 P(artefact), equal priors; mean over blocks per candidate. k > n: other orientation (-).',
+                lambda n, k, e=eps: walker.ws_haplotype(n, k, 0, 0, e) if k <= n else None)
         table_page(
-            pdf, 'Walker 2.2.0 score for the same reads (base quality 37)',
-            'Mutation in cis with the gHet ALT allele: n cis and k trans reads (trans orientation: next page).\n'
-            'Base qualities summed as counts (74 per read); asymmetric probabilities 1e-3 / 0.5 / 0.9.\n'
-            'Colours use the 3.0.0 classes for comparison; 2.2.0 itself used WS >= 1000 / WS < 1.',
+            pdf, 'Walker 2.2.0 score (base quality 37), mutated haplotype only',
+            'Same evidence as pages 1-3: n ALT and k REF reads on the mutated haplotype, in cis with the gHet ALT\n'
+            'allele, no reads from the other haplotype. 2.2.0 also counted every REF read of the other haplotype as\n'
+            'support (cis), and summed base qualities as counts (74 per read). 2.2.0 classes: WS >= 1000 / WS < 1.',
             lambda n, k: walker.ws_legacy(74 * n, 74 * k) if k <= n else None)
         # page 4 shows cis only in colour; add a compact cis-vs-trans page
         rows = list(range(1, N_MAX + 1))

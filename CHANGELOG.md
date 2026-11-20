@@ -12,10 +12,12 @@ supported WS >= 1000, contradicted WS < 1) must be re-derived; about 5 concordan
 - **Fragments counted once.** Overlapping mates covering the candidate or a gHet were two observations in 2.x; now one
   (the mates' observations are combined; disagreement = other). gHets fetched twice (own span and mate span) were
   counted twice for one read in 2.x.
-- **Symmetric scoring.** 2.x used probability 0.001 for discordance when the mutation is in cis with the gHet-ALT
-  allele but 0.1 when it is in trans, so the same reads scored very differently depending on the gHet allele the
-  mutation happened to be phased with (9 concordant + 1 discordant read: WS 6 in cis, 1183 in trans). Both orientations
-  now use the same ε.
+- **Haplotype-specific scoring (as in LiRA).** Only the mutated haplotype's fragments are evidence: ALT = concordant,
+  REF = discordant; the other haplotype's fragments are equally likely under the true and the artefact model and
+  cancel. 2.x counted them as support (cis), so WS grew with total linked depth (e.g. 2 ALT fragments plus 8 REF
+  fragments of the other haplotype: WS ~30 instead of ~7). 2.x was also asymmetric: discordance tolerated at 0.001 in
+  cis and 0.1 in trans (9 concordant + 1 discordant read: WS 6 in cis, 1183 in trans); both orientations are now
+  scored alike. Artefact model: ALT on a fraction φ = 0.5 of the haplotype's copies (`--artefact-fraction`).
 - **Haplotype-level pooling** of the evidence: read-backed phase of the gHets around a candidate, blocks joined by the
   phased VCF (`--phased-vcf`; the gHet sample's column), every fragment counted once per block; WS = mean over blocks
   (`--no-ghet-pooling`: mean of per-gHet scores, always reported as `WS_ghet_mean`). At 10-12x this roughly doubles the
@@ -28,7 +30,9 @@ supported WS >= 1000, contradicted WS < 1) must be re-derived; about 5 concordan
 - `--legacy-scoring` keeps the 2.x model (for comparison), in its numerically stable form.
 
 - **Mutation burden** (`--burden`): LiRA-style rate per composite coverage with a power map on sampled autosomal blocks,
-  the error-plus-true-rate fit and a pooled rate; per-variant composite coverage in the TXT output.
+  composite coverage = maximum over discordance-free gHets (LiRA's code), d_c measured on gHet pairs, the
+  error-plus-true-rate fit with p free and with p = 0.5 (LiRA's code), and a pooled rate.
+- **Reference signatures** (`--signatures`): 96-channel PTA artefact signatures compared with the Walker classes.
 
 ### Bugs fixed
 - **Underflow:** with many concordant trans observations all likelihoods underflowed to 0 and WS became 0

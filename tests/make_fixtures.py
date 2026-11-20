@@ -230,8 +230,10 @@ class Builder:
         pos0 = 60000
         self.somatic.append((pos0 + 1, self.ref[pos0], other_base(self.ref[pos0], 2), 'BadQual'))
         self.expected['S13'] = dict(pos=pos0 + 1, scored=False)
-        # S14 supported (pooled), S15 intermediate, S16 unscored (gHet hom in the cell's genotype)
-        self.expected['profiles'] = {'supported': 7, 'contradicted': 1, 'unscored': 3, 'all candidates': 12,
+        # haplotype-specific model: supported = >= 5 ALT fragments on the mutated haplotype without REF there (WS >= 15
+        # at epsilon ~0.01 needs 6): S1, S2, S14; S4 (5 ALT, WS 14.96), S5, S6, S12, S15 intermediate; S3
+        # contradicted; S9a, S10, S16 unscored
+        self.expected['profiles'] = {'supported': 3, 'contradicted': 1, 'unscored': 3, 'all candidates': 12,
                                      'non_candidate': 1}
 
         # gHet pairs for epsilon
@@ -269,7 +271,7 @@ class Builder:
         # haplotype); 6 further fragments link the two gHets without covering the candidate (read-backed phase).
         # Per gHet: 6 concordant each (mean = WS of 6); pooled: one block with 12 concordant fragments.
         pos0, _, alt = self.snv(102501, 'S14', n_cis=6, n_trans=6, composite_c=3, haplotype_blocks=1,
-                                read_backed_blocks=1, pooled_concordant=12)
+                                read_backed_blocks=1, mut_hap_alt=6, mut_hap_ref=0, other_hap_ref=6)
         g1 = self.ghet(pos0 - 90, alt_hap=1)
         g2 = self.ghet(pos0 + 90, alt_hap=0)
         for start, g in ((pos0 - 95, g1), (pos0 - 9, g2)):
@@ -288,7 +290,7 @@ class Builder:
         # S15 107501: gHet 60 bp before (same read, 4 fragments) and 500 bp after (mate, 4 fragments); no fragment
         # links the two gHets: 2 blocks (WS of 4) without phase, 1 block (WS of 8) with the phased VCF
         pos0, _, alt = self.snv(107501, 'S15', n_cis=4, n_trans=4, composite_c=2, haplotype_blocks=2,
-                                read_backed_blocks=2, pooled_concordant=8)
+                                read_backed_blocks=2, mut_hap_alt=4, mut_hap_ref=0, other_hap_ref=4)
         g1 = self.ghet(pos0 - 60, alt_hap=1)
         g2 = self.ghet(pos0 + 500, alt_hap=0)
         for i in range(4):
@@ -361,6 +363,14 @@ class Builder:
                 ref, alt = self.germline[pos0][:2]
                 f.write('%s\t%d\t.\t%s\t%s\t.\tPASS\t.\tGT\t%s\t%s\n' % (CONTIG, pos0 + 1, ref, alt,
                                                                        self.phased_normal[pos0], self.phased[pos0]))
+        # reference signatures (synthetic): flat, C>T-only, and an excluded column
+        import itertools
+        channels = ['%s[%s]%s' % (a, t, b) for t in ('C>A', 'C>G', 'C>T', 'T>A', 'T>C', 'T>G') for a in 'ACGT'
+                    for b in 'ACGT']
+        with open(os.path.join(outdir, 'signatures.tsv'), 'w') as f:
+            f.write('channel\tSBSblood\tFLAT\tCT_ONLY\n')
+            for i, ch in enumerate(channels):
+                f.write('%s\t%g\t%g\t%g\n' % (ch, (i % 7) / 300, 1 / 96, (1 / 16) if 32 <= i < 48 else 0))
         for path in (germ, som, phased):
             subprocess.run(['bgzip', '-f', path], check=True)
             subprocess.run(['tabix', '-f', '-p', 'vcf', path + '.gz'], check=True)

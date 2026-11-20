@@ -9,31 +9,31 @@ calibrate the PTA-artefact probability cutoff per cell.
 
 For a candidate that is heterozygous in a cell, Walker takes every read pair (fragment) that covers the candidate and a
 gHet within `--max-insert` bp, on the same read or on the mate. Overlapping mates count once; if they disagree at a
-site the fragment counts as "other". Per gHet the fragments are classified as
+site the fragment counts as "other". Each fragment is assigned to a haplotype by its gHet allele(s).
 
-| | somatic REF | somatic ALT |
-|---|---|---|
-| **gHet REF** | cis | trans |
-| **gHet ALT** | trans | cis |
+A PTA artefact arises on one template copy, so, like a true mutation, it sits on one haplotype. On that (mutated)
+haplotype a true mutation shows ALT on every fragment (REF only at the background rate ε); an artefact shows ALT on
+only part of the fragments. On the other haplotype both show REF. The other haplotype's fragments are therefore
+equally likely under both hypotheses and carry no evidence - as in LiRA, where composite coverage is the ALT reads on
+the mutated haplotype and discordant reads are its REF reads. Per haplotype block, with a = ALT and r = REF fragments
+per haplotype, four models are compared with equal priors (haplotype h mutated, for both h):
 
-A true mutation sits on one haplotype, so all informative fragments are cis (mutation on the gHet-ALT haplotype) or
-all are trans (gHet-REF haplotype), apart from background errors. Artefacts that arise during amplification appear
-with both gHet alleles. Three models are compared with equal priors:
+- true h: ALT on h at 1 - ε, REF on h at ε; the other haplotype ALT at ε;
+- artefact h: ALT on h at φ (`--artefact-fraction`, default 0.5 = LiRA's expectation for lesion-derived artefacts),
+  REF at 1 - φ; the other haplotype ALT at ε.
 
-- `M_cis`: trans fragments at the background rate ε;
-- `M_trans`: cis fragments at rate ε;
-- `M_fp`: cis and trans equally likely (the somatic allele is independent of the haplotype).
+WS = -10·log10 P(artefact | data). About 5 ALT fragments on the mutated haplotype without REF there give WS ≈ 15; one
+REF fragment there with one ALT gives WS ≈ 0.03-0.3 (ε 0.001-0.01). Artefacts in (nearly) all copies of a haplotype (φ ≈ 1, the first
+amplification round) cannot be told from true mutations by any linkage method. Walker 2.x (and the first 3.0.0
+draft) counted the other haplotype's REF fragments as support, which inflated WS with the total linked depth.
 
 **Haplotype-level pooling.** The gHets around a candidate are phased into haplotype blocks from the reads themselves
 (read-backed phase: gHet pairs linked by >= 2 fragments with a minor fraction <= `--epsilon-max-pair-discordance`,
 strongest links first; a gHet seen only in linking fragments can connect two others). Blocks that no fragment connects
-are joined with `--phased-vcf` (e.g. SHAPEIT) where a block has phased gHets, by majority vote. Every fragment is then
-assigned to a haplotype per block (fragments whose gHet alleles disagree within a block count as "other") and counted
-once per block, as cis (hap 0 + REF or hap 1 + ALT) or trans. The block score is `-10·log10 P(M_fp | data)`; `WS` is the
-mean over the informative blocks. One concordant fragment adds about 3 to the score; 5 concordant fragments without
-discordance give WS ≈ 15. `--no-ghet-pooling` scores the mean of per-gHet scores instead (`WS_ghet_mean` in the TXT
-output is always written). LiRA itself used the maximum over gHets for the composite coverage and filtered on any
-discordant read; it used SHAPEIT only to assign positions to haplotypes in its power map.
+are joined with `--phased-vcf` (e.g. SHAPEIT; the gHet sample's column) where a block has phased gHets, by majority
+vote. Every fragment is assigned to a haplotype per block (fragments whose gHet alleles disagree within a block count
+as "other") and counted once per block. `WS` is the mean over blocks with at least one ALT fragment.
+`--no-ghet-pooling` scores the mean of per-gHet scores instead (`WS_ghet_mean` in the TXT output is always written).
 
 **ε per cell.** In a diploid region, two gHets linked by fragments show only two of the four allele combinations. The
 minor-combination rate over gHet pairs is the empirical background discordance of the cell (amplification and
@@ -49,19 +49,24 @@ mapping problems). ε = (minor + 0.5) / (fragments + 1), bounded by `--epsilon-m
 
 A rate estimate after LiRA (Bohrson et al. 2019, Methods: power estimation, aggregate power, rate calculation):
 
-- **Composite coverage** of a candidate SNV without any discordant fragment: the maximum over its gHets of the
-  fragments carrying the ALT allele with the mutated haplotype's gHet allele (`composite_c` in the TXT output).
+- **Composite coverage** of a candidate SNV (LiRA's compare step): per gHet, the orientation with more ALT fragments;
+  concordant = ALT fragments on that haplotype, discordant = REF fragments on it; composite coverage = the maximum
+  over the candidate's discordance-free gHets (`composite_c` in the TXT output).
   M_c = number of such candidate SNVs (FILTER PASS, autosomes, het in the cell) with composite coverage c.
 - **Power map** on `--burden-blocks` random autosomal blocks of `--burden-block-size` bp (fixed seed): for every position
   and haplotype, the number of fragments of that haplotype covering the position (BQ >= `--min-bq`) and a gHet within
   `--max-insert`, maximised over gHets. Haplotypes across gHets come from `--phased-vcf` when given (LiRA used SHAPEIT
   for the same purpose); otherwise each gHet's REF allele is taken as haplotype 0, exact where a position links to one
   gHet. P_c = the count of position-haplotypes with value c, scaled to the autosomes.
-- **Adjustment** for true variants lost to a noise-discordant fragment: P_c x (1 - d_c), d_c = 1 - (1 - ε)^(2c) (LiRA
-  measured d_c on gHet pairs; here it follows from the per-cell ε, which is itself measured on gHet pairs). LiRA's bulk
-  term is not used (germline filtering is SMuRF's job).
+- **Adjustment** for true variants lost to a noise-discordant fragment: P_c x (1 - d_c), with d_c measured as in LiRA
+  on the gHet pairs (share of usable pairs with c concordant fragments that have any discordant fragment); where
+  fewer than 20 pairs have that c, d_c = 1 - (1 - ε)^c. LiRA's bulk term is not used (germline filtering is SMuRF's
+  job).
 - **Rate** per c: Jeffreys (M_c + 1/2) / (P_c + 1) with a 95% interval; Poisson ML fit of LiRA's
-  rate(c) = K p^(c-2) + T (decaying error component plus true rate T), and a pooled rate over c >= `--burden-min-c`.
+  rate(c) = K p^(c-2) + T (decaying error component plus true rate T), once with p free (the paper) and once with
+  p = 0.5 (LiRA's code), and a pooled rate over c >= `--burden-min-c`. An artefact on half of a haplotype's copies
+  shows c ALT and no REF fragments with probability 0.5^c, so the free p estimates the typical artefact fraction; p near
+  0.5 with similar T values indicates a robust estimate (the short c range at 10-12x makes the free fit less stable).
   Burden = rate x 2 x autosomal bp (autosomal SNVs per diploid genome).
 
 The estimate covers the candidate SNVs that reach Walker: losses upstream (joint-calling QUAL, GQ, VAF, minimum ALT
@@ -94,6 +99,8 @@ Contig names must be the same in all inputs (Walker warns when somatic contigs a
 | `--profile-min-fragments` | 3 | informative fragments needed to call a variant "contradicted" in the profiles |
 | `--profile-min-variants` | 20 | supported and contradicted SNVs needed to estimate the artefact share of the unscored candidates |
 | `--qc-ws-low` / `--qc-ws-high` | 1 / 15 | class boundaries in the QC report |
+| `--artefact-fraction` | 0.5 | φ of the artefact model |
+| `--signatures` / `--signatures-exclude` | none | reference 96-channel signatures (TSV, `channel` column) compared with the Walker classes in the QC report (needs `--reference`) |
 | `--burden` | off | LiRA-style rate / burden estimate (see above) |
 | `--burden-blocks` / `--burden-block-size` | 300 / 100000 | sampled autosomal blocks for the power map |
 | `--burden-min-c` / `--burden-max-c` | 5 / 30 | pooled-rate threshold / composite-coverage cap |
@@ -116,7 +123,7 @@ gHets are biallelic SNVs, heterozygous in the gHet sample.
 | `<prefix>.walker.txt` (`-f txt`) | one row per candidate and cell, with header: counts, WS, WS with the fixed ε, fragments on the same read / mate only, nearest gHet, VAF, per-gHet `pos:cis/trans/other:score` |
 | `<prefix>.walker.pairs.txt` (`-f txt`) | the gHet pairs used for ε: allele-combination counts, phased-VCF orientation, status |
 | `<prefix>.walker.qc.tsv` (always) | QC metrics per cell (`sample`, `metric`, `value`) |
-| `<prefix>.walker.qc.pdf` (`-f pdf`) | QC report, 5 pages per cell: summary; background discordance (pair discordance, against fragment count and distance, agreement with the phased VCF); impact of the per-cell ε (score scatter, class-change table, score curves, distributions); Walker scores (distribution, against VAF and fragments, discordant fraction with the LiRA expectations); informativeness (scored fraction against distance to the nearest gHet with and without mate linkage, fragments on the same read vs mate only, per chromosome, gHets per candidate); with `--reference` a 6th page: 96-channel profiles of the candidate SNVs that are supported, contradicted, unscored and all, cosine similarities (also against the fixed-ε classes) and an indicative artefact share of the unscored candidates (least-squares mixture of the contradicted and supported profiles) |
+| `<prefix>.walker.qc.pdf` (`-f pdf`) | QC report, 5 pages per cell: summary; background discordance (pair discordance, against fragment count and distance, agreement with the phased VCF); impact of the per-cell ε (score scatter, class-change table, score curves, distributions); Walker scores (distribution, against VAF and fragments, discordant fraction with the LiRA expectations); informativeness (scored fraction against distance to the nearest gHet with and without mate linkage, fragments on the same read vs mate only, per chromosome, gHets per candidate); with `--reference` a 6th page: 96-channel profiles of the candidate SNVs that are supported, contradicted, unscored and all, cosine similarities (also against the fixed-ε classes) and an indicative artefact share of the unscored candidates (least-squares mixture of the contradicted and supported profiles); with `--signatures` a further page: the reference signatures, their cosine similarity with each class and the artefact share of the unscored candidates with each signature as the artefact profile |
 
 ## Tests
 

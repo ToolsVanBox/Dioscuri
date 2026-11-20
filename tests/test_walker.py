@@ -70,22 +70,33 @@ def ws_of(fields):
 
 class TestScoring(unittest.TestCase):
     def test_symmetric(self):
-        for n in (1, 5, 20):
-            self.assertAlmostEqual(walker.ws_symmetric(n, 0, 0.01), walker.ws_symmetric(0, n, 0.01))
-            self.assertAlmostEqual(walker.ws_symmetric(n, 2, 0.01), walker.ws_symmetric(2, n, 0.01))
+        # swapping the haplotype labels does not change the score
+        for a, r, oa, orf in ((1, 0, 0, 3), (5, 0, 0, 5), (9, 2, 1, 7)):
+            self.assertAlmostEqual(walker.ws_haplotype(a, r, oa, orf, 0.01), walker.ws_haplotype(oa, orf, a, r, 0.01))
 
     def test_scale(self):
-        # 5 concordant fragments ~ WS 15 (the default 'supported' threshold)
+        # 5 ALT fragments on the mutated haplotype, no REF there: WS ~15
         e = 1e-3
-        p_fp = 0.5 ** 5 / ((1 - e) ** 5 + 0.5 ** 5 + e ** 5)
-        self.assertAlmostEqual(walker.ws_symmetric(5, 0, e), -10 * math.log10(p_fp), places=6)
-        self.assertAlmostEqual(walker.ws_symmetric(5, 0, e), 15.16, places=2)
-        self.assertGreater(walker.ws_symmetric(30, 0, 0.01), walker.ws_symmetric(10, 0, 0.01))
-        self.assertLess(walker.ws_symmetric(9, 3, 0.01), 1)
+        p_fp = (0.5 ** 5 + e ** 5) / ((1 - e) ** 5 + 0.5 ** 5 + 2 * e ** 5)
+        self.assertAlmostEqual(walker.ws_haplotype(5, 0, 0, 0, e), -10 * math.log10(p_fp), places=6)
+        self.assertAlmostEqual(walker.ws_haplotype(5, 0, 0, 0, e), 15.16, places=2)
+        self.assertGreater(walker.ws_haplotype(30, 0, 0, 0, 0.01), walker.ws_haplotype(10, 0, 0, 0, 0.01))
+        self.assertLess(walker.ws_haplotype(3, 3, 0, 6, 0.01), 1)
+
+    def test_other_haplotype_carries_no_evidence(self):
+        # REF fragments of the non-mutated haplotype hardly change the score (they cancel between the models);
+        # the 2.x / symmetric model counted them as support: 2 ALT + 8 other-haplotype REF gave WS ~30
+        for e in (0.001, 0.01):
+            self.assertAlmostEqual(walker.ws_haplotype(2, 0, 0, 0, e), walker.ws_haplotype(2, 0, 0, 8, e), places=2)
+        self.assertLess(walker.ws_haplotype(2, 0, 0, 8, 0.01), 7)
 
     def test_epsilon_effect(self):
-        # one discordant fragment in 10 is more plausible for a true variant when the background is higher
-        self.assertGreater(walker.ws_symmetric(9, 1, 0.05), walker.ws_symmetric(9, 1, 0.001))
+        # one REF fragment among 10 on the mutated haplotype is more plausible for a true variant at higher background
+        self.assertGreater(walker.ws_haplotype(9, 1, 0, 5, 0.05), walker.ws_haplotype(9, 1, 0, 5, 0.001))
+
+    def test_artefact_fraction(self):
+        # a lower assumed artefact fraction makes ALT-only evidence more convincing
+        self.assertGreater(walker.ws_haplotype(4, 0, 0, 4, 0.01, phi=0.25), walker.ws_haplotype(4, 0, 0, 4, 0.01))
 
     def test_legacy_no_underflow(self):
         # Walker 2.2.0 returned 0 here (all three likelihoods underflow to 0.0)
@@ -100,6 +111,14 @@ class TestScoring(unittest.TestCase):
         T, K, p, _ = walker.fit_error_plus_true(cs, m, pw)
         self.assertAlmostEqual(T / 1e-6, 1.0, places=2)
         self.assertAlmostEqual(p, 0.5, places=2)
+
+    def test_fit_fixed_p(self):
+        cs = list(range(2, 13))
+        pw = [1e7] * len(cs)
+        m = [p * (5e-6 * 0.5 ** (c - 2) + 1e-6) for c, p in zip(cs, pw)]
+        T, K, p, _ = walker.fit_error_plus_true(cs, m, pw, p_fixed=0.5)
+        self.assertEqual(p, 0.5)
+        self.assertAlmostEqual(T / 1e-6, 1.0, places=2)
 
     def test_rate_interval(self):
         r, lo, hi = walker.rate_interval(10, 1e6)
@@ -161,8 +180,9 @@ class TestFixtures(unittest.TestCase):
             for key in ('haplotype_blocks', 'read_backed_blocks'):
                 if key in e:
                     self.assertEqual(int(r[key]), e[key], '%s %s' % (name, key))
-            if 'pooled_concordant' in e:
-                self.assertEqual(int(r['pooled_cis']) + int(r['pooled_trans']), e['pooled_concordant'], name)
+            for key in ('mut_hap_alt', 'mut_hap_ref', 'other_hap_ref'):
+                if key in e:
+                    self.assertEqual(int(r[key]), e[key], '%s %s' % (name, key))
             if 'composite_c' in e:
                 want = 'NA' if e['composite_c'] is None else str(e['composite_c'])
                 self.assertEqual(r['composite_c'], want, '%s composite_c' % name)
@@ -236,7 +256,8 @@ class TestFixtures(unittest.TestCase):
 
     def test_profiles(self):
         prefix = self.run_walker('profiles', '--reference', os.path.join(self.fx, 'ref.fa'),
-                                 '--profile-min-variants', '1')
+                                 '--profile-min-variants', '1', '--signatures', os.path.join(self.fx, 'signatures.tsv'),
+                                 '--signatures-exclude', 'SBSblood')
         qc = read_qc(prefix + '.walker.qc.tsv')
         e = self.exp['profiles']
         for cls in ('supported', 'contradicted', 'unscored', 'all candidates'):
@@ -245,6 +266,11 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(int(qc['profile_snvs_mismatch']), 0)
         w = float(qc['profile_artefact_share_unscored'])
         self.assertTrue(0 <= w <= 1)
+        # reference signatures: two compared, SBSblood excluded
+        self.assertIn('signature_cosine_FLAT_contradicted', qc)
+        self.assertIn('signature_cosine_CT_ONLY_supported', qc)
+        self.assertFalse(any('SBSblood' in k for k in qc))
+        self.assertTrue(0 <= float(qc['signature_artefact_share_unscored_FLAT']) <= 1)
         # context of S1 from the reference, pyrimidine convention
         txt = read_txt(prefix + '.walker.txt')
         with open(os.path.join(self.fx, 'ref.fa')) as f:
@@ -322,13 +348,12 @@ class TestFixtures(unittest.TestCase):
         r = self.row(txt, 'S14')
         self.assertEqual(int(r['haplotype_blocks']), 1)
         self.assertEqual(int(r['read_backed_blocks']), 1)
-        self.assertEqual(int(r['pooled_cis']) + int(r['pooled_trans']), 12)
-        self.assertEqual(min(int(r['pooled_cis']), int(r['pooled_trans'])), 0)
-        self.assertAlmostEqual(float(r['WS']), walker.ws_symmetric(12, 0, e), places=3)
-        self.assertAlmostEqual(float(r['WS_ghet_mean']), walker.ws_symmetric(6, 0, e), places=3)
+        self.assertAlmostEqual(float(r['WS']), walker.ws_haplotype(6, 0, 0, 6, e), places=3)
+        self.assertAlmostEqual(float(r['WS_ghet_mean']), walker.ws_haplotype(3, 0, 0, 3, e), places=3)
+        self.assertGreater(float(r['WS']), float(r['WS_ghet_mean']))
         r = self.row(txt, 'S15')
         self.assertEqual(int(r['haplotype_blocks']), 2)
-        self.assertAlmostEqual(float(r['WS']), walker.ws_symmetric(4, 0, e), places=3)
+        self.assertAlmostEqual(float(r['WS']), walker.ws_haplotype(2, 0, 0, 2, e), places=3)
 
     def test_pooling_joined_by_phase(self):
         prefix = self.run_walker('phased', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
@@ -336,7 +361,7 @@ class TestFixtures(unittest.TestCase):
         e = self.eps('phased')
         self.assertEqual(int(r['haplotype_blocks']), 1)
         self.assertEqual(int(r['blocks_joined_by_phase']), 2)
-        self.assertAlmostEqual(float(r['WS']), walker.ws_symmetric(8, 0, e), places=3)
+        self.assertAlmostEqual(float(r['WS']), walker.ws_haplotype(4, 0, 0, 4, e), places=3)
 
     def test_no_pooling(self):
         txt = read_txt(self.run_walker('nopool', '--no-ghet-pooling') + '.walker.txt')
@@ -352,7 +377,8 @@ class TestFixtures(unittest.TestCase):
     @unittest.skipUnless(HAVE_MPL, 'matplotlib not installed')
     def test_pdf(self):
         prefix = self.run_walker('pdf', '--reference', os.path.join(self.fx, 'ref.fa'), '--profile-min-variants', '1',
-                                 '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
+                                 '--signatures', os.path.join(self.fx, 'signatures.tsv'), '--signatures-exclude',
+                                 'SBSblood', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
                                  formats=('vcf', 'pdf'))
         self.assertGreater(os.path.getsize(prefix + '.walker.qc.pdf'), 10_000)
 
