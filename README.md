@@ -100,6 +100,7 @@ Contig names must be the same in all inputs (Walker warns when somatic contigs a
 | `--profile-min-variants` | 20 | supported and contradicted SNVs needed to estimate the artefact share of the unscored candidates |
 | `--qc-ws-low` / `--qc-ws-high` | 1 / 10 | class boundaries in the QC report |
 | `--artefact-fraction` | 0.5 | φ of the artefact model |
+| `--known-info` | none | INFO key of known population variants (e.g. `GNOMAD_COMMON`): scored, but not candidates in the QC profiles and the burden (PTATO passes it) |
 | `--signatures` / `--signatures-exclude` | none | reference 96-channel signatures (TSV, `channel` column) compared with the Walker classes in the QC report (needs `--reference`) |
 | `--burden` | off | LiRA-style rate / burden estimate (see above) |
 | `--burden-blocks` / `--burden-block-size` | 300 / 100000 | sampled autosomal blocks for the power map |

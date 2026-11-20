@@ -215,8 +215,9 @@ class Builder:
         self.somatic.append((49998, self.ref[49997:50002], self.ref[49997]))
         self.expected['S9b'] = dict(pos=49998, scored=False)
 
-        # S10: no gHet in the window
+        # S10: no gHet in the window; marked as a known population variant (INFO/GNOMAD_COMMON=1)
         self.snv(52501, 'S10', scored=False, ghets_in_window=0)
+        self.somatic[-1] = self.somatic[-1] + ('PASS', 'GNOMAD_COMMON=1')
 
         # S12: 4 discordant fragments with MAPQ 0
         def mapq_of(i):
@@ -336,7 +337,8 @@ class Builder:
         os.remove(sam)
 
         subprocess.run(['samtools', 'faidx', os.path.join(outdir, 'ref.fa')], check=True)
-        header = ['##fileformat=VCFv4.2', '##FILTER=<ID=BadQual,Description="Failed QUAL">', '##contig=<ID=%s,length=%d>' % (CONTIG, LENGTH),
+        header = ['##fileformat=VCFv4.2', '##FILTER=<ID=BadQual,Description="Failed QUAL">',
+                  '##INFO=<ID=GNOMAD_COMMON,Number=A,Type=Integer,Description="Common gnomAD allele">', '##contig=<ID=%s,length=%d>' % (CONTIG, LENGTH),
                   '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
                   '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">']
         germ = os.path.join(outdir, 'germline.vcf')
@@ -354,7 +356,9 @@ class Builder:
             for rec in sorted(self.somatic):
                 pos1, ref, alt = rec[:3]
                 filt = rec[3] if len(rec) > 3 else 'PASS'
-                f.write('%s\t%d\t.\t%s\t%s\t200\t%s\t.\tGT:AD\t0/0:20,0\t0/1:6,6\n' % (CONTIG, pos1, ref, alt, filt))
+                info = rec[4] if len(rec) > 4 else '.'
+                f.write('%s\t%d\t.\t%s\t%s\t200\t%s\t%s\tGT:AD\t0/0:20,0\t0/1:6,6\n' % (CONTIG, pos1, ref, alt, filt,
+                                                                                         info))
         phased = os.path.join(outdir, 'phased.vcf')
         with open(phased, 'w') as f:
             f.write('\n'.join(header[:3]) + '\n')

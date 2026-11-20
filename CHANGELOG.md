@@ -32,6 +32,7 @@ supported WS >= 1000, contradicted WS < 1) must be re-derived; about 5 concordan
 - **Mutation burden** (`--burden`): LiRA-style rate per composite coverage with a power map on sampled autosomal blocks,
   composite coverage = maximum over discordance-free gHets (LiRA's code), d_c measured on gHet pairs, the
   error-plus-true-rate fit with p free and with p = 0.5 (LiRA's code), and a pooled rate.
+- **Known population variants** (`--known-info`, e.g. GNOMAD_COMMON): not candidates in the QC profiles and the burden.
 - **Reference signatures** (`--signatures`): 96-channel PTA artefact signatures compared with the Walker classes.
 
 ### Bugs fixed

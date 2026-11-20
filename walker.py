@@ -97,6 +97,9 @@ def parse_args(argv=None):
                          'report (needs --reference)')
     io.add_argument('--signatures-exclude', action='append', default=None,
                     help='Signature column to ignore (repeatable), e.g. SBSblood')
+    io.add_argument('--known-info', default=None,
+                    help='INFO key marking known population variants (e.g. GNOMAD_COMMON, 1 = common allele): such '
+                         'records are scored but are not candidates in the QC profiles and the burden estimate')
     io.add_argument('--bin-size', type=int, default=10_000_000, help='Bin size for parallel processing (default 1e7)')
 
     rd = p.add_argument_group('read selection')
@@ -397,8 +400,22 @@ def sbs96_context(fasta, chrom, pos0, ref, alt):
     return '%s[%s>%s]%s' % (tri[0], ref, alt, tri[2])
 
 
-def is_candidate(rec, call):
-    """FILTER PASS (or empty) and, if present, the cell's FORMAT/FT PASS (or empty)."""
+def is_known(rec, key):
+    """INFO/<key> >= 1 for the first ALT allele (e.g. GNOMAD_COMMON from the gnomAD annotation step)."""
+    if not key or key not in rec.info:
+        return False
+    v = rec.info[key]
+    v = v[0] if isinstance(v, (tuple, list)) else v
+    try:
+        return v is not None and float(v) >= 1
+    except (TypeError, ValueError):
+        return False
+
+
+def is_candidate(rec, call, known_key=None):
+    """FILTER PASS (or empty), not a known population variant, and, if present, the cell's FORMAT/FT PASS (or empty)."""
+    if is_known(rec, known_key):
+        return False
     filters = list(rec.filter.keys())
     if filters and filters != ['PASS']:
         return False
@@ -897,7 +914,8 @@ def score_bin(task):
                                      if STATE['phased'] else {})
             res = score_variant(var, cell, ghet_cache[gs], CFG['epsilon_by_cell'][cell], phase_cache[cell])
             res['kind'] = var['kind']
-            res['candidate'] = is_candidate(rec, call)
+            res['candidate'] = is_candidate(rec, call, CFG.get('known_info'))
+            res['known'] = is_known(rec, CFG.get('known_info'))
             res['context'] = None
             if var['kind'] == 'SNV' and STATE['fasta'] is not None:
                 res['context'] = sbs96_context(STATE['fasta'], var['chrom'], var['pos0'], var['ref'], var['alt'])
@@ -1433,6 +1451,7 @@ def qc_metrics(cfg, cell, rows, eps):
                 m['signature_cosine_%s_%s' % (name, cls.replace(' ', '_'))] = v
             m['signature_artefact_share_unscored_%s' % name] = w
             m['signature_artefact_share_unscored_%s_fit_cosine' % name] = fit
+    m['known_population_variants'] = sum(1 for _, _, r in rows if r.get('known'))
     for kind in ('all', 'SNV', 'indel'):
         sel = [r for _, _, r in rows if kind == 'all' or r['kind'] == kind]
         scored = [r for r in sel if r['WS'] is not None]
@@ -2002,7 +2021,7 @@ def main(argv=None):
         'mate_linkage': not args.no_mate_linkage, 'include_improper_pairs': args.include_improper_pairs,
         'legacy_scoring': args.legacy_scoring, 'ghet_pooling': not args.no_ghet_pooling,
         'artefact_fraction': args.artefact_fraction,
-        'signatures': signatures, 'signatures_path': args.signatures, 'epsilon': args.epsilon, 'epsilon_fixed': args.epsilon_fixed,
+        'signatures': signatures, 'signatures_path': args.signatures, 'known_info': args.known_info, 'epsilon': args.epsilon, 'epsilon_fixed': args.epsilon_fixed,
         'epsilon_min': args.epsilon_min, 'epsilon_max': args.epsilon_max, 'epsilon_stride': args.epsilon_stride,
         'epsilon_min_fragments': args.epsilon_min_fragments, 'epsilon_min_pairs': args.epsilon_min_pairs,
         'epsilon_max_pair_discordance': args.epsilon_max_pair_discordance,

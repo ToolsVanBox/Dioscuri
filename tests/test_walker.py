@@ -326,6 +326,21 @@ class TestFixtures(unittest.TestCase):
                     want[c] = want.get(c, 0) + 1
         self.assertEqual(dict(hist), want)
 
+    def test_known_variants(self):
+        prefix = self.run_walker('known', '--reference', os.path.join(self.fx, 'ref.fa'), '--profile-min-variants', '1',
+                                 '--known-info', 'GNOMAD_COMMON')
+        qc = read_qc(prefix + '.walker.qc.tsv')
+        self.assertEqual(int(qc['known_population_variants']), 1)
+        # S10 (known) is no longer a candidate: one unscored SNV fewer in the profiles
+        self.assertEqual(int(qc['profile_n_unscored']), self.exp['profiles']['unscored'] - 1)
+        self.assertEqual(self.row(read_txt(prefix + '.walker.txt'), 'S10')['candidate'], 'no')
+        # without --known-info nothing changes
+        qc0 = read_qc(self.run_walker('profiles', '--reference', os.path.join(self.fx, 'ref.fa'),
+                                      '--profile-min-variants', '1', '--signatures',
+                                      os.path.join(self.fx, 'signatures.tsv'), '--signatures-exclude',
+                                      'SBSblood') + '.walker.qc.tsv')
+        self.assertEqual(int(qc0['known_population_variants']), 0)
+
     def test_phased_vcf(self):
         prefix = self.run_walker('phased', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
         qc = read_qc(prefix + '.walker.qc.tsv')
