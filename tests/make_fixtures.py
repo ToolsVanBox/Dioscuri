@@ -230,10 +230,10 @@ class Builder:
         pos0 = 60000
         self.somatic.append((pos0 + 1, self.ref[pos0], other_base(self.ref[pos0], 2), 'BadQual'))
         self.expected['S13'] = dict(pos=pos0 + 1, scored=False)
-        # haplotype-specific model: supported = >= 5 ALT fragments on the mutated haplotype without REF there (WS >= 15
-        # at epsilon ~0.01 needs 6): S1, S2, S14; S4 (5 ALT, WS 14.96), S5, S6, S12, S15 intermediate; S3
-        # contradicted; S9a, S10, S16 unscored
-        self.expected['profiles'] = {'supported': 3, 'contradicted': 1, 'unscored': 3, 'all candidates': 12,
+        # haplotype-specific model, supported = WS >= 10 (4 ALT fragments on the mutated haplotype without REF there):
+        # S1, S2, S4, S5, S14; S6, S12 (3 ALT, WS 9.4), S15 (2 x 2 ALT) intermediate; S3 contradicted; S9a, S10, S16
+        # unscored
+        self.expected['profiles'] = {'supported': 5, 'contradicted': 1, 'unscored': 3, 'all candidates': 12,
                                      'non_candidate': 1}
 
         # gHet pairs for epsilon

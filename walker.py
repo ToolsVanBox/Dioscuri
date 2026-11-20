@@ -139,9 +139,9 @@ def parse_args(argv=None):
     qc = p.add_argument_group('QC report')
     qc.add_argument('--qc-ws-low', type=float, default=1.0,
                     help='WS below this = "contradicted" in the QC report (default 1)')
-    qc.add_argument('--qc-ws-high', type=float, default=15.0,
-                    help='WS at or above this = "supported" in the QC report (default 15, about 5 concordant '
-                         'fragments without discordance)')
+    qc.add_argument('--qc-ws-high', type=float, default=10.0,
+                    help='WS at or above this = "supported" in the QC report (default 10, about 3-4 ALT fragments on '
+                         'the mutated haplotype without REF there)')
     qc.add_argument('--profile-min-fragments', type=int, default=3,
                     help='Minimum informative fragments for a "contradicted" variant in the profiles (default 3)')
     qc.add_argument('--profile-min-variants', type=int, default=20,

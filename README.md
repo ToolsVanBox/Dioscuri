@@ -98,7 +98,7 @@ Contig names must be the same in all inputs (Walker warns when somatic contigs a
 | `--reference` | none | indexed FASTA; enables the 96-channel profiles in the QC report |
 | `--profile-min-fragments` | 3 | informative fragments needed to call a variant "contradicted" in the profiles |
 | `--profile-min-variants` | 20 | supported and contradicted SNVs needed to estimate the artefact share of the unscored candidates |
-| `--qc-ws-low` / `--qc-ws-high` | 1 / 15 | class boundaries in the QC report |
+| `--qc-ws-low` / `--qc-ws-high` | 1 / 10 | class boundaries in the QC report |
 | `--artefact-fraction` | 0.5 | φ of the artefact model |
 | `--signatures` / `--signatures-exclude` | none | reference 96-channel signatures (TSV, `channel` column) compared with the Walker classes in the QC report (needs `--reference`) |
 | `--burden` | off | LiRA-style rate / burden estimate (see above) |

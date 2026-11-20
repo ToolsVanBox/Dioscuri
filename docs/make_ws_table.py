@@ -23,7 +23,7 @@ from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 
 import walker  # noqa: E402
 
-LOW, HIGH = 1.0, 15.0              # provisional classes (thresholds.ini [PTATO])
+LOW, HIGH = 1.0, 10.0              # provisional classes (thresholds.ini [PTATO])
 COLOURS = {'contradicted': '#f4a6a6', 'intermediate': '#fde7a9', 'supported': '#b7e1b0', 'na': '#eeeeee'}
 N_MAX, K_MAX = 20, 6
 

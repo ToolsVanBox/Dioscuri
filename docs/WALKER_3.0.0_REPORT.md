@@ -78,7 +78,9 @@ scikit-learn, scipy). Image: Python 3.12, **no ENTRYPOINT** (required for Nextfl
 WS = -10 log10 P(artefact | data), equal priors, per haplotype block, counting only the mutated haplotype. With
 ε = 0.001-0.01: one ALT fragment ~ WS 4.8; **5 ALT fragments without REF on that haplotype ~ WS 15**; 10 ~ 30;
 1 ALT + 1 REF on it ~ 0.03-0.3. Because the other haplotype no longer counts, reaching a given WS needs about twice
-the linked coverage of the first 3.0.0 draft. Provisional classes in `thresholds.ini [PTATO]`: supported WS >= 15,
+the linked coverage of the first 3.0.0 draft. Provisional classes in `thresholds.ini [PTATO]`: supported WS >= 10
+(decided 2026-11-20; about 3-4 ALT fragments without REF on the mutated haplotype at 10-12x; to be adapted to the
+data),
 contradicted WS < 1 (P(artefact) > 0.79; requires a REF fragment on the mutated haplotype). For the profiles a
 contradicted SNV also needs >= 3 informative fragments.
 
