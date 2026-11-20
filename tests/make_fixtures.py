@@ -20,6 +20,8 @@ Scenarios (POS 1-based; reads 100 bp, base quality 40, MAPQ 60 unless stated):
   S9b 49998 5 bp REF deletion spanning the bin boundary at 50001, no reads.
   S10 52501 SNV without a gHet in the window.
   S12 57501 6 concordant fragments (MAPQ 60) + 4 fragments with MAPQ 0 without the mutation (2 cis, 2 trans).
+  S14 102501 pooling over two read-linked gHets (opposite phase); S15 107501 two unlinked gHets, joined only by the
+            phased VCF; S16 112501 gHet het in NORMAL, hom-ref in CELL's genotype (scored with --ghet-sample NORMAL).
   Pairs 62001-97760: 120 gHet pairs (60 bp apart, 20 fragments each, mates 500 bp downstream) for epsilon:
             every 5th pair has 1 discordant fragment; pairs 116-117: second gHet hom in the reads (one haplotype);
             pairs 118-119: 8 of 20 fragments discordant (excluded as high discordance).
@@ -32,7 +34,7 @@ import subprocess
 import sys
 
 CONTIG = '1'
-LENGTH = 100_000
+LENGTH = 130_000
 READ_LEN = 100
 BQ = 'I'            # phred 40
 BASES = 'ACGT'
@@ -49,6 +51,7 @@ class Builder:
         self.sam = []
         self.germline = {}      # pos0 -> (ref, alt, gt_normal, gt_cell)
         self.phased = {}        # pos0 -> phased GT of CELL (haplotype 0|haplotype 1)
+        self.phased_normal = {}  # pos0 -> phased GT of NORMAL
         self.somatic = []       # (pos1, ref, alt[, filter])
         self.expected = {}
         self.n = 0
@@ -95,7 +98,9 @@ class Builder:
         alt = other_base(ref)
         self.germline[pos0] = (ref, alt, '0/1', cell_gt)
         hap = alt_hap if not phased_wrong else 1 - alt_hap
-        self.phased[pos0] = '0|0' if cell_gt == '0/0' else ('0|1' if hap == 1 else '1|0')
+        het = '0|1' if hap == 1 else '1|0'
+        self.phased[pos0] = '0|0' if cell_gt == '0/0' else het
+        self.phased_normal[pos0] = het
         return {'pos0': pos0, 'ref': ref, 'alt': alt, 'alt_hap': alt_hap}
 
     @staticmethod
@@ -225,7 +230,8 @@ class Builder:
         pos0 = 60000
         self.somatic.append((pos0 + 1, self.ref[pos0], other_base(self.ref[pos0], 2), 'BadQual'))
         self.expected['S13'] = dict(pos=pos0 + 1, scored=False)
-        self.expected['profiles'] = {'supported': 6, 'contradicted': 1, 'unscored': 2, 'all candidates': 9,
+        # S14 supported (pooled), S15 intermediate, S16 unscored (gHet hom in the cell's genotype)
+        self.expected['profiles'] = {'supported': 7, 'contradicted': 1, 'unscored': 3, 'all candidates': 12,
                                      'non_candidate': 1}
 
         # gHet pairs for epsilon
@@ -250,10 +256,66 @@ class Builder:
                 usable += 1
                 minor += n_flip
                 total += 20
+        self.pooling_scenarios()
+        usable += 1             # the S14 gHet pair: 6 linking fragments, no discordance, phase correct
+        total += 6
         self.expected['epsilon'] = dict(pairs_usable=usable, pairs_one_haplotype=2, pairs_high_discordance=2,
                                         minor_fragments=minor, pair_fragments=total,
                                         estimate=(minor + 0.5) / (total + 1),
                                         phase_pairs_compared=usable, phase_agreement=(usable - 10) / usable)
+
+    def pooling_scenarios(self):
+        # S14 102501: gHets 90 bp either side (opposite phase), each linked to the candidate by 6 fragments (3 per
+        # haplotype); 6 further fragments link the two gHets without covering the candidate (read-backed phase).
+        # Per gHet: 6 concordant each (mean = WS of 6); pooled: one block with 12 concordant fragments.
+        pos0, _, alt = self.snv(102501, 'S14', n_cis=6, n_trans=6, composite_c=3, haplotype_blocks=1,
+                                read_backed_blocks=1, pooled_concordant=12)
+        g1 = self.ghet(pos0 - 90, alt_hap=1)
+        g2 = self.ghet(pos0 + 90, alt_hap=0)
+        for start, g in ((pos0 - 95, g1), (pos0 - 9, g2)):
+            for i in range(6):
+                hap = i % 2
+                subs = {g['pos0']: self.allele(g, hap)}
+                if hap == 1:
+                    subs[pos0] = alt
+                s1 = start + (i % 5)
+                self.fragment(s1, s1 + 400, subs)
+        for i in range(6):
+            hap = i % 2
+            subs = {g1['pos0']: self.allele(g1, hap), g2['pos0']: self.allele(g2, hap)}
+            self.fragment(pos0 - 150 + (i % 5), pos0 + 50 + (i % 5), subs)
+
+        # S15 107501: gHet 60 bp before (same read, 4 fragments) and 500 bp after (mate, 4 fragments); no fragment
+        # links the two gHets: 2 blocks (WS of 4) without phase, 1 block (WS of 8) with the phased VCF
+        pos0, _, alt = self.snv(107501, 'S15', n_cis=4, n_trans=4, composite_c=2, haplotype_blocks=2,
+                                read_backed_blocks=2, pooled_concordant=8)
+        g1 = self.ghet(pos0 - 60, alt_hap=1)
+        g2 = self.ghet(pos0 + 500, alt_hap=0)
+        for i in range(4):
+            hap = i % 2
+            subs = {g1['pos0']: self.allele(g1, hap)}
+            if hap == 1:
+                subs[pos0] = alt
+            s1 = pos0 - 65 + (i % 4)
+            self.fragment(s1, s1 + 300, subs)
+        for i in range(4):
+            hap = i % 2
+            subs = {g2['pos0']: self.allele(g2, hap)}
+            if hap == 1:
+                subs[pos0] = alt
+            self.fragment(pos0 - 50 + (i % 4), pos0 + 420 + (i % 4), subs)
+
+        # S16 112501: gHet het in NORMAL but hom-ref in CELL's genotype, while the cell's reads show both alleles:
+        # unscored by default, 8 concordant fragments with --ghet-sample NORMAL
+        pos0, _, alt = self.snv(112501, 'S16', scored=False, ghets_in_window=0, normal_n_cis=8)
+        g = self.ghet(pos0 + 40, alt_hap=1, cell_gt='0/0')
+        for i in range(8):
+            hap = i % 2
+            subs = {g['pos0']: self.allele(g, hap)}
+            if hap == 1:
+                subs[pos0] = alt
+            s1 = pos0 - 55 + (i % 40)
+            self.fragment(s1, s1 + 300, subs)
 
     # -- files ----------------------------------------------------------------------------------------------------
     def write(self, outdir):
@@ -294,10 +356,11 @@ class Builder:
         phased = os.path.join(outdir, 'phased.vcf')
         with open(phased, 'w') as f:
             f.write('\n'.join(header[:3]) + '\n')
-            f.write('#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tCELL\n')
+            f.write('#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNORMAL\tCELL\n')
             for pos0 in sorted(self.phased):
                 ref, alt = self.germline[pos0][:2]
-                f.write('%s\t%d\t.\t%s\t%s\t.\tPASS\t.\tGT\t%s\n' % (CONTIG, pos0 + 1, ref, alt, self.phased[pos0]))
+                f.write('%s\t%d\t.\t%s\t%s\t.\tPASS\t.\tGT\t%s\t%s\n' % (CONTIG, pos0 + 1, ref, alt,
+                                                                       self.phased_normal[pos0], self.phased[pos0]))
         for path in (germ, som, phased):
             subprocess.run(['bgzip', '-f', path], check=True)
             subprocess.run(['tabix', '-f', '-p', 'vcf', path + '.gz'], check=True)

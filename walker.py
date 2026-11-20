@@ -120,6 +120,9 @@ def parse_args(argv=None):
     sc.add_argument('--epsilon-max-pair-discordance', type=float, default=0.3,
                     help='Pairs with a higher minor-combination fraction are treated as genotype/copy-number errors '
                          'and excluded from the estimate (default 0.3)')
+    sc.add_argument('--no-ghet-pooling', action='store_true',
+                    help='Score as the mean of per-gHet scores instead of pooling fragments per haplotype block '
+                         '(read-backed phase, blocks joined by --phased-vcf)')
     sc.add_argument('--legacy-scoring', action='store_true',
                     help='Walker 2.x scoring: base qualities as counts, asymmetric probabilities (1e-3/0.5/0.9), '
                          'uninformative gHets included in the mean (numerically stable version)')
@@ -448,10 +451,14 @@ class GhetIndex:
 
 
 def phased_genotypes(cell, chrom, start0, end0):
-    """{pos0: (gt tuple, ref, alt)} for phased biallelic SNV genotypes of the cell in the optional phased VCF(s)."""
+    """
+    {pos0: (gt tuple, ref, alt)}: phased biallelic SNV genotypes from the optional phased VCF(s), of the gHet sample
+    (e.g. the normal; its genotypes are the most reliable) or, if that sample is not in a file, of the cell.
+    """
     out = {}
     for vf in STATE['phased']:
-        if cell not in vf.header.samples:
+        sample = ghet_sample_of(cell) if ghet_sample_of(cell) in vf.header.samples else cell
+        if sample not in vf.header.samples:
             continue
         try:
             it = vf.fetch(chrom, max(0, start0), min(end0, MAX_POS))
@@ -460,7 +467,7 @@ def phased_genotypes(cell, chrom, start0, end0):
         for rec in it:
             if rec.alts is None or len(rec.alts) != 1 or len(rec.ref) != 1 or len(rec.alts[0]) != 1:
                 continue
-            call = rec.samples[cell]
+            call = rec.samples[sample]
             gt = call['GT']
             if not call.phased or not is_het(gt):
                 continue
@@ -603,7 +610,66 @@ def variant_info(rec):
     return info
 
 
-def score_variant(var, cell, ghets, eps):
+def haplotype_blocks(gpos_list, units, phase, alleles, max_discordance):
+    """
+    Haplotype blocks of the gHets around a candidate: read-backed phase first (gHets linked by fragments; edges with
+    >= 2 majority fragments and a minor fraction <= max_discordance, strongest first), then blocks joined with the
+    phased VCF where it covers at least one gHet of a block (majority vote over its phased gHets).
+    units: list of {gpos: 'R'/'A'} (one per fragment, or per read without mate linkage).
+    Returns ({gpos: (block id, haplotype of the ALT allele)}, {gpos: (read-backed block root, orientation)}).
+    """
+    edges = {}
+    for al in units:
+        ks = sorted(al)
+        for i in range(len(ks)):
+            for j in range(i + 1, len(ks)):
+                e = edges.setdefault((ks[i], ks[j]), [0, 0])
+                e[0 if al[ks[i]] == al[ks[j]] else 1] += 1
+    parent = {g: g for g in gpos_list}
+    par = {g: 0 for g in gpos_list}
+
+    def find(g):
+        path = []
+        while parent[g] != g:
+            path.append(g)
+            g = parent[g]
+        for node in reversed(path):
+            if parent[node] != g:
+                par[node] ^= par[parent[node]]
+            parent[node] = g
+        return g
+
+    ranked = []
+    for (g1, g2), (same, opp) in edges.items():
+        total, major, minor = same + opp, max(same, opp), min(same, opp)
+        if major >= 2 and minor / total <= max_discordance:
+            ranked.append((-major, minor, g1, g2, 0 if same >= opp else 1))
+    for _, _, g1, g2, rel in sorted(ranked):
+        r1, r2 = find(g1), find(g2)
+        if r1 != r2:
+            parent[r2] = r1
+            par[r2] = par[g1] ^ par[g2] ^ rel
+    orient = {}
+    for g in gpos_list:
+        root = find(g)
+        orient[g] = (root, par[g] if g != root else 0)
+    votes = collections.defaultdict(lambda: [0, 0])
+    for g, (root, o) in orient.items():
+        ph = phase.get(g)
+        if ph is not None and ph[1:] == alleles[g]:
+            alt_hap = 0 if ph[0][0] == 1 else 1
+            votes[root][alt_hap ^ o] += 1
+    out = {}
+    for g, (root, o) in orient.items():
+        if root in votes:
+            offset = 0 if votes[root][0] >= votes[root][1] else 1
+            out[g] = ('phased', o ^ offset)
+        else:
+            out[g] = (root, o)
+    return out, orient
+
+
+def score_variant(var, cell, ghets, eps, phase=None):
     w = CFG['max_insert']
     min_bq = CFG['min_bq']
     pos0 = var['pos0']
@@ -613,10 +679,29 @@ def score_variant(var, cell, ghets, eps):
     result = {'nearest_ghet': nearest, 'ghets_in_window': len(candidates)}
     per_ghet = collections.OrderedDict()
     inf_frags, same_read_frags = set(), set()
+    units = []          # gHet alleles per fragment (per read without mate linkage), for read-backed phase
+    evidence = []       # (qname, somatic class, {gpos: gHet class}) per fragment covering the candidate
     if candidates:
         cand_pos = [g[0] for g in candidates]
         frags = fetch_fragments(cell, var['chrom'], pos0 - w, pos0 + w + 1)
         for qname, views in frags.items():
+            obs_by_view = {}
+            for v in views:
+                lo_i, hi_i = bisect.bisect_left(cand_pos, v.start), bisect.bisect_left(cand_pos, v.end)
+                obs_by_view[id(v)] = {g[0]: o for g, o in ((g, ghet_class(v, g, min_bq))
+                                                         for g in candidates[lo_i:hi_i]) if o is not None}
+
+            def alleles_of(pool):
+                merged = collections.defaultdict(list)
+                for v in pool:
+                    for gpos, o in obs_by_view[id(v)].items():
+                        merged[gpos].append(o)
+                return {gpos: combine(obs, G_OTHER) for gpos, obs in merged.items()}
+
+            for unit in ([views] if CFG['mate_linkage'] else [[v] for v in views]):
+                al = {g: a for g, (a, _) in alleles_of(unit).items() if a != G_OTHER}
+                if len(al) >= 2:
+                    units.append(al)
             som = []
             for v in views:
                 if v.covers(pos0):
@@ -628,23 +713,14 @@ def score_variant(var, cell, ghets, eps):
             s_cls, s_bq = combine([o for _, o in som], S_OTHER)
             carriers = [v for v, _ in som]
             pool = views if CFG['mate_linkage'] else carriers
-            lo = min(v.start for v in pool)
-            hi = max(v.end for v in pool)
-            for g in candidates[bisect.bisect_left(cand_pos, lo):bisect.bisect_left(cand_pos, hi)]:
-                obs, from_carrier = [], False
-                for v in pool:
-                    if v.covers(g[0]):
-                        o = ghet_class(v, g, min_bq)
-                        if o is not None:
-                            obs.append(o)
-                            from_carrier = from_carrier or any(v is c for c in carriers)
-                if not obs:
-                    continue
-                g_cls, g_bq = combine(obs, G_OTHER)
-                if g[0] not in per_ghet:
-                    per_ghet[g[0]] = {'n_cis': 0, 'n_trans': 0, 'n_other': 0, 'w_cis': 0, 'w_trans': 0, 'w_other': 0,
+            carrier_obs = alleles_of(carriers)
+            pool_obs = alleles_of(pool)
+            evidence.append((qname, s_cls, {g: a for g, (a, _) in pool_obs.items()}))
+            for gpos, (g_cls, g_bq) in pool_obs.items():
+                if gpos not in per_ghet:
+                    per_ghet[gpos] = {'n_cis': 0, 'n_trans': 0, 'n_other': 0, 'w_cis': 0, 'w_trans': 0, 'w_other': 0,
                                       'Rr': 0, 'Ra': 0, 'Ar': 0, 'Aa': 0}
-                c = per_ghet[g[0]]
+                c = per_ghet[gpos]
                 weight = g_bq + s_bq
                 if s_cls == S_OTHER or g_cls == G_OTHER:
                     c['n_other'] += 1
@@ -658,7 +734,7 @@ def score_variant(var, cell, ghets, eps):
                     c['n_trans'] += 1
                     c['w_trans'] += weight
                 inf_frags.add(qname)
-                if from_carrier:
+                if gpos in carrier_obs:
                     same_read_frags.add(qname)
 
     scores, scores_fixed = [], []
@@ -689,17 +765,62 @@ def score_variant(var, cell, ghets, eps):
     if n_cis + n_trans > 0 and n_minor == 0:
         composite = max((c['Aa'] if c['n_cis'] else c['Ra']) for c in per_ghet.values()
                         if c['n_cis'] + c['n_trans'] > 0)
+
+    # Haplotype-level pooling: every fragment counted once per haplotype block (read-backed phase, blocks joined by
+    # the phased VCF); the score is the mean over informative blocks
+    blocks = {}
+    n_read_blocks = n_joined = 0
+    if evidence and not CFG['legacy_scoring']:
+        # all gHets in the window take part in the read-backed phase (a gHet seen only in linking fragments can
+        # connect two gHets of the candidate)
+        assign, read_blocks = haplotype_blocks(
+            [g[0] for g in candidates], units, phase or {}, {g[0]: (g[1], g[2]) for g in candidates},
+            CFG['epsilon_max_pair_discordance'])
+        linked = [g for g in per_ghet if per_ghet[g]['n_cis'] + per_ghet[g]['n_trans'] > 0]
+        n_read_blocks = len({read_blocks[g][0] for g in linked})
+        n_joined = len({read_blocks[g][0] for g in linked if assign[g][0] == 'phased'})
+        for _, s_cls, gal in evidence:
+            haps = collections.defaultdict(set)
+            for gpos, a in gal.items():
+                if gpos in assign and a != G_OTHER:
+                    block, alt_hap = assign[gpos]
+                    haps[block].add(alt_hap if a == G_ALT else 1 - alt_hap)
+            for block, hs in haps.items():
+                b = blocks.setdefault(block, {'h0r': 0, 'h0a': 0, 'h1r': 0, 'h1a': 0, 'other': 0})
+                if len(hs) != 1 or s_cls == S_OTHER:
+                    b['other'] += 1
+                else:
+                    b['h%d%s' % (hs.pop(), s_cls)] += 1
+    pooled, pooled_fixed = [], []
+    p_cis = p_trans = p_other = p_minor = 0
+    for b in blocks.values():
+        bc, bt = b['h0r'] + b['h1a'], b['h0a'] + b['h1r']
+        p_cis += bc
+        p_trans += bt
+        p_other += b['other']
+        if bc + bt:
+            p_minor += min(bc, bt)
+            pooled.append(ws_symmetric(bc, bt, eps))
+            pooled_fixed.append(ws_symmetric(bc, bt, CFG['epsilon_fixed']))
+    ghet_mean = statistics.mean(scores) if scores else None
+    ghet_mean_fixed = statistics.mean(scores_fixed) if scores_fixed else None
+    use_pooled = CFG['ghet_pooling'] and not CFG['legacy_scoring']
     result.update({
         'composite_c': composite,
-        'WS': statistics.mean(scores) if scores else None,
+        'WS': (statistics.mean(pooled) if pooled else None) if use_pooled else ghet_mean,
+        'WS_fixed': (statistics.mean(pooled_fixed) if pooled_fixed else None) if use_pooled else ghet_mean_fixed,
+        'WS_ghet_mean': ghet_mean,
         'WS_min': min(scores) if scores else None,
-        'WS_fixed': statistics.mean(scores_fixed) if scores_fixed else None,
+        'haplotype_blocks': sum(1 for b in blocks.values() if b['h0r'] + b['h0a'] + b['h1r'] + b['h1a']),
+        'read_backed_blocks': n_read_blocks, 'blocks_joined_by_phase': n_joined,
+        'pooled_cis': p_cis, 'pooled_trans': p_trans, 'pooled_other': p_other,
         'ghets_linked': len(per_ghet),
         'ghets_informative': sum(1 for c in per_ghet.values() if c['n_cis'] + c['n_trans'] > 0),
         'fragments': len(inf_frags), 'same_read_fragments': len(same_read_frags),
         'mate_only_fragments': len(inf_frags - same_read_frags),
         'n_cis': n_cis, 'n_trans': n_trans, 'n_other': n_other,
-        'discordant_fraction': n_minor / (n_cis + n_trans) if n_cis + n_trans else None,
+        'discordant_fraction': ((p_minor / (p_cis + p_trans) if p_cis + p_trans else None) if use_pooled
+                                else (n_minor / (n_cis + n_trans) if n_cis + n_trans else None)),
         'details': ';'.join(details) if details else '.',
     })
     return result
@@ -720,6 +841,7 @@ def score_bin(task):
     chrom, bin_start, bin_end = task
     w = CFG['max_insert']
     ghet_cache = {}
+    phase_cache = {}
     results = []
     for rec in iter_bin_records(STATE['somatic'], chrom, bin_start, bin_end):
         var = variant_info(rec)
@@ -731,7 +853,10 @@ def score_bin(task):
             gs = ghet_sample_of(cell)
             if gs not in ghet_cache:
                 ghet_cache[gs] = GhetIndex(gs, chrom, bin_start - 1 - 2 * w, bin_end + 2 * w + 1)
-            res = score_variant(var, cell, ghet_cache[gs], CFG['epsilon_by_cell'][cell])
+            if cell not in phase_cache:
+                phase_cache[cell] = (phased_genotypes(cell, chrom, bin_start - 1 - 2 * w, bin_end + 2 * w + 1)
+                                     if STATE['phased'] else {})
+            res = score_variant(var, cell, ghet_cache[gs], CFG['epsilon_by_cell'][cell], phase_cache[cell])
             res['kind'] = var['kind']
             res['candidate'] = is_candidate(rec, call)
             res['context'] = None
@@ -985,7 +1110,9 @@ def contig_order(vcf_path, header):
 # ---------------------------------------------------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------------------------------------------------
-TXT_COLUMNS = ['sample', 'chrom', 'pos', 'ref', 'alt', 'type', 'WS', 'WS_min', 'WS_fixed_epsilon', 'ghets_in_window',
+TXT_COLUMNS = ['sample', 'chrom', 'pos', 'ref', 'alt', 'type', 'WS', 'WS_ghet_mean', 'WS_min', 'WS_fixed_epsilon',
+               'haplotype_blocks', 'read_backed_blocks', 'blocks_joined_by_phase', 'pooled_cis', 'pooled_trans',
+               'pooled_other', 'ghets_in_window',
                'ghets_linked', 'ghets_informative', 'fragments', 'same_read_fragments', 'mate_only_fragments', 'n_cis',
                'n_trans', 'n_other', 'discordant_fraction', 'composite_c', 'nearest_ghet_bp', 'vaf', 'candidate', 'context',
                'ghets']
@@ -1011,6 +1138,7 @@ def add_header_lines(header, cfg, eps_res):
         ('WS', '1', 'Float', 'Walker score: phred-scaled probability that the linked-read pattern is not explained by '
                              'an artefact (mean over informative gHets)'),
         ('WSN', '1', 'Integer', 'Walker: number of informative gHets'),
+        ('WSB', '1', 'Integer', 'Walker: number of informative haplotype blocks (WS = mean over blocks)'),
         ('WSF', '1', 'Integer', 'Walker: number of informative fragments (read pairs)'),
         ('WSD', '1', 'Float', 'Walker: discordant fraction (minority combination over cis+trans, pooled over gHets)'),
     ]
@@ -1049,6 +1177,7 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
                         call = rec.samples[cell]
                         call['WS'] = round(res['WS'], 4)
                         call['WSN'] = res['ghets_informative']
+                        call['WSB'] = res['haplotype_blocks']
                         call['WSF'] = res['fragments']
                         if res['discordant_fraction'] is not None:
                             call['WSD'] = round(res['discordant_fraction'], 4)
@@ -1056,7 +1185,11 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
                         bed_out.write('%s\t%d\t%d\t%s\t%s\n' % (chrom, rec.pos - 1, rec.pos, cell, fmt(res['WS'])))
                 if txt_out:
                     txt_out.write('\t'.join([cell, chrom, str(rec.pos), rec.ref, alt, res['kind'], fmt(res['WS']),
-                                             fmt(res['WS_min']), fmt(res['WS_fixed']), fmt(res['ghets_in_window']),
+                                             fmt(res['WS_ghet_mean']), fmt(res['WS_min']), fmt(res['WS_fixed']),
+                                             fmt(res['haplotype_blocks']), fmt(res['read_backed_blocks']),
+                                             fmt(res['blocks_joined_by_phase']), fmt(res['pooled_cis']),
+                                             fmt(res['pooled_trans']), fmt(res['pooled_other']),
+                                             fmt(res['ghets_in_window']),
                                              fmt(res['ghets_linked']), fmt(res['ghets_informative']),
                                              fmt(res['fragments']), fmt(res['same_read_fragments']),
                                              fmt(res['mate_only_fragments']), fmt(res['n_cis']), fmt(res['n_trans']),
@@ -1710,7 +1843,7 @@ def main(argv=None):
         'phased_vcfs': [os.path.abspath(p) for p in (args.phased_vcf or [])],
         'min_mapq': args.min_mapq, 'min_bq': args.min_bq, 'max_insert': args.max_insert,
         'mate_linkage': not args.no_mate_linkage, 'include_improper_pairs': args.include_improper_pairs,
-        'legacy_scoring': args.legacy_scoring, 'epsilon': args.epsilon, 'epsilon_fixed': args.epsilon_fixed,
+        'legacy_scoring': args.legacy_scoring, 'ghet_pooling': not args.no_ghet_pooling, 'epsilon': args.epsilon, 'epsilon_fixed': args.epsilon_fixed,
         'epsilon_min': args.epsilon_min, 'epsilon_max': args.epsilon_max, 'epsilon_stride': args.epsilon_stride,
         'epsilon_min_fragments': args.epsilon_min_fragments, 'epsilon_min_pairs': args.epsilon_min_pairs,
         'epsilon_max_pair_discordance': args.epsilon_max_pair_discordance,

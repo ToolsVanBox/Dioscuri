@@ -16,6 +16,10 @@ supported WS >= 1000, contradicted WS < 1) must be re-derived; about 5 concordan
   allele but 0.1 when it is in trans, so the same reads scored very differently depending on the gHet allele the
   mutation happened to be phased with (9 concordant + 1 discordant read: WS 6 in cis, 1183 in trans). Both orientations
   now use the same ε.
+- **Haplotype-level pooling** of the evidence: read-backed phase of the gHets around a candidate, blocks joined by the
+  phased VCF (`--phased-vcf`; the gHet sample's column), every fragment counted once per block; WS = mean over blocks
+  (`--no-ghet-pooling`: mean of per-gHet scores, always reported as `WS_ghet_mean`). At 10-12x this roughly doubles the
+  evidence for candidates linked to two gHets with few fragments each.
 - **Per-cell ε** estimated from gHet pairs (see README), with fallback to `--epsilon-fixed`; every score is also
   computed with the fixed ε for the QC report. `--epsilon <number>` fixes it.
 - **Fragment counts instead of base-quality sums.** 2.x summed the two base qualities per read as binomial counts (one

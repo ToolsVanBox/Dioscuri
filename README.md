@@ -24,8 +24,16 @@ with both gHet alleles. Three models are compared with equal priors:
 - `M_trans`: cis fragments at rate ε;
 - `M_fp`: cis and trans equally likely (the somatic allele is independent of the haplotype).
 
-The per-gHet score is `-10·log10 P(M_fp | data)`; the Walker score `WS` is the mean over the informative gHets. One
-concordant fragment adds about 3 to the score; 5 concordant fragments without discordance give WS ≈ 15.
+**Haplotype-level pooling.** The gHets around a candidate are phased into haplotype blocks from the reads themselves
+(read-backed phase: gHet pairs linked by >= 2 fragments with a minor fraction <= `--epsilon-max-pair-discordance`,
+strongest links first; a gHet seen only in linking fragments can connect two others). Blocks that no fragment connects
+are joined with `--phased-vcf` (e.g. SHAPEIT) where a block has phased gHets, by majority vote. Every fragment is then
+assigned to a haplotype per block (fragments whose gHet alleles disagree within a block count as "other") and counted
+once per block, as cis (hap 0 + REF or hap 1 + ALT) or trans. The block score is `-10·log10 P(M_fp | data)`; `WS` is the
+mean over the informative blocks. One concordant fragment adds about 3 to the score; 5 concordant fragments without
+discordance give WS ≈ 15. `--no-ghet-pooling` scores the mean of per-gHet scores instead (`WS_ghet_mean` in the TXT
+output is always written). LiRA itself used the maximum over gHets for the composite coverage and filtered on any
+discordant read; it used SHAPEIT only to assign positions to haplotypes in its power map.
 
 **ε per cell.** In a diploid region, two gHets linked by fragments show only two of the four allele combinations. The
 minor-combination rate over gHet pairs is the empirical background discordance of the cell (amplification and
@@ -72,7 +80,8 @@ Contig names must be the same in all inputs (Walker warns when somatic contigs a
 | Option | Default | |
 |---|---|---|
 | `--sample` | all VCF samples with a BAM | cells to score (repeatable) |
-| `--ghet-sample` | the cell | sample whose genotype defines the gHets (e.g. the normal, to avoid losing gHets to allelic dropout) |
+| `--ghet-sample` | the cell | sample whose genotype defines the gHets (PTATO: the normal - recovers true hets that the cell genotypes as hom at low depth; the phased VCF column of this sample joins blocks) |
+| `--no-ghet-pooling` | off | mean of per-gHet scores instead of haplotype-block pooling |
 | `--min-mapq` / `--min-bq` | 20 / 20 | read and base filters (2.x: 0 / 0) |
 | `--max-insert` | 1000 | window for mates and gHets (bp) |
 | `--no-mate-linkage` | off | same-read linkage only (2.x) |

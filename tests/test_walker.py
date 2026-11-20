@@ -158,6 +158,11 @@ class TestFixtures(unittest.TestCase):
                         'ghets_linked', 'ghets_in_window'):
                 if key in e:
                     self.assertEqual(int(r[key]), e[key], '%s %s' % (name, key))
+            for key in ('haplotype_blocks', 'read_backed_blocks'):
+                if key in e:
+                    self.assertEqual(int(r[key]), e[key], '%s %s' % (name, key))
+            if 'pooled_concordant' in e:
+                self.assertEqual(int(r['pooled_cis']) + int(r['pooled_trans']), e['pooled_concordant'], name)
             if 'composite_c' in e:
                 want = 'NA' if e['composite_c'] is None else str(e['composite_c'])
                 self.assertEqual(r['composite_c'], want, '%s composite_c' % name)
@@ -261,14 +266,14 @@ class TestFixtures(unittest.TestCase):
                                  '--burden-min-c', '3', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
         qc = read_qc(prefix + '.walker.qc.tsv')
         self.assertEqual(int(qc['burden_blocks']), 6)
-        self.assertEqual(int(qc['burden_autosomal_bp']), 100_000)
+        self.assertEqual(int(qc['burden_autosomal_bp']), 130_000)
         self.assertGreater(float(qc['burden_powered_fraction']), 0)
-        # discordance-free candidate SNVs with c >= 2: S1, S2, S4, S5, S6, S12
-        self.assertEqual(int(qc['burden_variants_with_composite_c']), 6)
+        # discordance-free candidate SNVs with c >= 2: S1, S2, S4, S5, S6, S12, S14, S15
+        self.assertEqual(int(qc['burden_variants_with_composite_c']), 8)
         self.assertGreater(float(qc['burden_snvs_pooled']), 0)
         with open(prefix + '.walker.burden.txt') as f:
             rows = [line.split('\t') for line in f.read().splitlines()[1:]]
-        self.assertEqual(sum(int(r[2]) for r in rows), 6)
+        self.assertEqual(sum(int(r[2]) for r in rows), 8)
         self.assertGreater(sum(int(r[3]) for r in rows), 0)
         # identical with one thread (deterministic block sampling)
         single = self.run_walker('burden1', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
@@ -301,9 +306,48 @@ class TestFixtures(unittest.TestCase):
         e = self.exp['epsilon']
         self.assertEqual(int(qc['ghet_phase_pairs_compared']), e['phase_pairs_compared'])
         self.assertAlmostEqual(float(qc['ghet_phase_agreement']), e['phase_agreement'], places=5)
-        # scoring is unaffected by the phased VCF
-        with open(prefix + '.walker.txt') as a, open(self.run_walker('default') + '.walker.txt') as b:
-            self.assertEqual(a.read(), b.read())
+        # the phased VCF changes WS only where it joins read-backed blocks (S15)
+        a = read_txt(prefix + '.walker.txt')
+        b = read_txt(self.run_walker('default') + '.walker.txt')
+        for pos in a:
+            if pos != self.exp['S15']['pos']:
+                self.assertEqual(a[pos]['WS'], b[pos]['WS'], pos)
+
+    def eps(self, name):
+        return float(read_qc(self.run_walker(name) + '.walker.qc.tsv')['epsilon'])
+
+    def test_pooling_read_backed(self):
+        txt = read_txt(self.run_walker('default') + '.walker.txt')
+        e = self.eps('default')
+        r = self.row(txt, 'S14')
+        self.assertEqual(int(r['haplotype_blocks']), 1)
+        self.assertEqual(int(r['read_backed_blocks']), 1)
+        self.assertEqual(int(r['pooled_cis']) + int(r['pooled_trans']), 12)
+        self.assertEqual(min(int(r['pooled_cis']), int(r['pooled_trans'])), 0)
+        self.assertAlmostEqual(float(r['WS']), walker.ws_symmetric(12, 0, e), places=3)
+        self.assertAlmostEqual(float(r['WS_ghet_mean']), walker.ws_symmetric(6, 0, e), places=3)
+        r = self.row(txt, 'S15')
+        self.assertEqual(int(r['haplotype_blocks']), 2)
+        self.assertAlmostEqual(float(r['WS']), walker.ws_symmetric(4, 0, e), places=3)
+
+    def test_pooling_joined_by_phase(self):
+        prefix = self.run_walker('phased', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
+        r = self.row(read_txt(prefix + '.walker.txt'), 'S15')
+        e = self.eps('phased')
+        self.assertEqual(int(r['haplotype_blocks']), 1)
+        self.assertEqual(int(r['blocks_joined_by_phase']), 2)
+        self.assertAlmostEqual(float(r['WS']), walker.ws_symmetric(8, 0, e), places=3)
+
+    def test_no_pooling(self):
+        txt = read_txt(self.run_walker('nopool', '--no-ghet-pooling') + '.walker.txt')
+        r = self.row(txt, 'S14')
+        self.assertEqual(r['WS'], r['WS_ghet_mean'])
+
+    def test_ghet_sample_normal(self):
+        txt = read_txt(self.run_walker('normal', '--ghet-sample', 'NORMAL') + '.walker.txt')
+        r = self.row(txt, 'S16')
+        self.assertEqual(int(r['n_cis']), self.exp['S16']['normal_n_cis'])
+        self.assertNotEqual(r['WS'], 'NA')
 
     @unittest.skipUnless(HAVE_MPL, 'matplotlib not installed')
     def test_pdf(self):
