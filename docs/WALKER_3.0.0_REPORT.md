@@ -102,7 +102,7 @@ of the donor (`params.walker_phased_qc`, default true: phase QC and joining of b
 (`params.walker_ghet_from_normal`, default true), Walker options in `thresholds.ini [Walker]` (burden on). The WS
 classes moved from hard-coded values (1000 / 1 in `ptatoCutoff.R`, 1 in `ptatoFilter.R` and the donor VCF) to
 `thresholds.ini [PTATO] walker_supported_ws` / `walker_contradicted_ws` (15 / 1, provisional; the scripts default to
-1000 / 1). QC report and metrics are always published (`QC/walker/<cell>/`).
+1000 / 1). QC report and metrics are always published (`qc/walker/<cell>/`).
 
 ## 8. Validation so far
 
