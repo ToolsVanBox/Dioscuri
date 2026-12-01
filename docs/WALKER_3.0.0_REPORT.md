@@ -1,6 +1,7 @@
 # Walker 3.0.0 - summary of changes and rationale
 
-Date: 2026-11-20 (updated after the comparison with LiRA's code). Code: `ToolsVanBox/Walker`, local branch `dev/walker-3.0.0` (from `main` = v2.2.0); PTATO integration:
+Date: 2026-11-20 (updated after the comparison with LiRA's code; section 6b added 2026-11-30 after the first real-data
+test; section 6c and bug 7 added 2026-12-01). Code: `ToolsVanBox/Walker`, local branch `dev/walker-3.0.0` (from `main` = v2.2.0); PTATO integration:
 `ToolsVanBox/PTATO_2`, local branch `dev/ptato-2.0-takeover`. Neither branch is pushed yet; the image `walker:3.0.0` is
 not built yet. Companion: `docs/Walker_3.0.0_WS_table.pdf` (WS for a given read support / contradiction).
 
@@ -44,6 +45,20 @@ mutated haplotype); downstream thresholds are provisional until the first real r
 4. **Shared file handles** across forked worker processes (one file offset for all) - a possible source of errors or
    run-to-run differences.
 5. Reads with the variant at query position 0 skipped; a possible hang of the process loop.
+6. **Reads counted twice** (found in the side-by-side test, 2026-11-28): 2.2.0 collected the gHets in the read's own
+   span *and* in its mate's span (`get_linked_gl_records` called for both) without removing duplicates. When the mates
+   overlap, a gHet in the overlap is found twice and the same read is appended twice to the cis/trans list; both
+   overlapping mates are then also counted as separate reads, with htslib's overlap base-quality adjustment (one mate
+   gets the summed quality, e.g. 80, the other 0 - the identical pairs `(80,40),(80,40)` and `(0,0),(0,0)` in the 2.2.0
+   txt). On PQD6GTDBBAE9 this explained 154 of the 220 SNV gHets whose counts differ from a faithful re-implementation
+   (run B); combined with base-quality sums used as counts, one extra read can move WS from 0 to several hundred
+   (cis 4 / trans 10: WS 0; cis 3 / trans 11: WS 569). 3.0.0 counts each fragment once (README, "fragments").
+7. **Input BAM without base-quality recalibration** (an input mismatch rather than a code bug; noted 2026-12-01): in
+   PTATO v1 Walker read the BAM published by ASAP, not the BQSR BAM the variants were called from. Because 2.2.0 used
+   the summed base qualities as read counts, its scores depended directly on uncalibrated base qualities, and a few
+   quality points could tip the cis/trans balance at the borderline sites described in item 6. In 3.0.0 base quality
+   is only a filter (BQ >= 20) and fragments are counted, so the published BAM is fine (storing the BQSR BAMs is not
+   an option); the remaining effect is which bases pass the BQ filter.
 
 ## 4. Speed and maintenance
 
@@ -84,6 +99,86 @@ data),
 contradicted WS < 1 (P(artefact) > 0.79; requires a REF fragment on the mutated haplotype). For the profiles a
 contradicted SNV also needs >= 3 informative fragments.
 
+## 6b. Update 2026-11-30: noise model, gHet QC, orientation fix, burden headline, QC report
+
+Prompted by the first real-data test (PQD6GTDBBAE9, 15x; `~/PTATO/walker_side_by_side/`; communication PDF
+`docs/Walker_3.0.0_noise_model.pdf`, script `docs/make_noise_model_report.py`).
+
+- **The single per-cell ε was wrong in shape.** gHet-pair discordance rose with depth (~1% at 4-6 fragments, 8.7% at
+  30+) and with distance; the pooled ε (0.0445) was dominated by deep pairs and by a few gHets out of step with their
+  neighbours. It was ~10x too high for the typical locus (one REF fragment on the mutated haplotype was forgiven).
+- **gHet QC** (`--ghet-qc-*`, `--no-ghet-qc`): a gHet with >= 3 judged pairs of which >= 50% are discordant
+  (>= 2 minor fragments, > 5%) is not used - genome-wide from the pass-1 pairs, and locally from the fragments in each
+  candidate's window. On the test cell: 2,892 gHets.
+- **Noise mixture** (`--noise-model mixture`, default; `single` = the previous behaviour): a locus is clean (fragments
+  discordant at ε) or noisy (at q, PTA chimeras / disturbed amplification); the share of noisy loci
+  w = logistic(a + b ln(depth) + c distance), fitted per cell by EM on the pairs after gHet QC (features capped at the
+  pairs' 99th percentiles). In the score the true-mutation model of the mutated haplotype becomes
+  (1 - w) Bin(ε) + w Bin(q), with w at the link's depth and distance; the artefact model is unchanged. Test cell:
+  ε = 0.0041, q = 0.163, w 0.02 (8 fragments, 100 bp) to 0.38 (40 fragments, 300 bp); observed and model discordance
+  agree in every depth and distance bin. Falls back to one ε when there is no distinct noisy component.
+- **Orientation fix** in `ws_haplotype`: only orientations whose mutated haplotype has >= 1 ALT fragment are scored
+  (the candidate was called from ALT reads). Before, "mutation on the haplotype without ALT, every ALT fragment an
+  error" was scored too; it lifted weak evidence towards WS ~3 and made WS non-monotonic in the ALT count.
+- **Burden**: headline = pooled rate (c >= `--burden-min-c`) and the p = 0.5 fit; the free-p fit is a diagnostic with a
+  warning when it collapses (p >= 0.8 or far below the pooled rate; test cell: p = 0.86, burden 1.7); d_c from pairs
+  without QC-failed gHets; c values without SNVs plotted as upper bounds. qc.tsv: `burden_snvs(_low/_high)`,
+  `burden_free_p_warning`.
+- **QC report redesigned** (8 pages): overview with warnings; noise model (pair discordance by QC status, observed vs
+  model by depth and distance, fitted w); impact (noise model vs single ε vs fixed ε); scores; informativeness;
+  profiles and signatures on shared y-axes; burden. New txt columns `WS_single_epsilon`, `ghets_qc_failed`,
+  `noise_w`; gHets that fail QC appear in `ghets` with score `qc`. New qc.tsv keys `noise_*`, `ghets_qc_flagged`,
+  `epsilon_single`, `*_single_epsilon`.
+- **Effect on the test cell** (re-scored from the run's counts; exact for 838 of 848): contradicted 451 -> 550,
+  intermediate 289 -> 194, supported 108 -> 104; the intermediates that move are mostly 1 REF fragment at shallow loci.
+  Deep candidates stay contradicted: with >= 20 fragments their median REF share on the mutated haplotype is 0.50 while
+  the expected noise there is ~1.7% - they look like artefacts, not noisy true mutations. The artefact share of the
+  supported class (signature fit) is unchanged (~0.75): the noise model calibrates noise, it does not change what an
+  artefact looks like. Next: a learned artefact model (φ distribution, artefact prior) - see
+  `docs/FUTURE_METHOD_AND_PAPER.md`.
+
+## 6c. Update 2026-12-01: learned artefact model
+
+WS keeps two fixed assumptions: an artefact sits on half of its haplotype's copies (φ = 0.5), and a candidate is as
+likely to be an artefact as a true mutation. On the test cell neither held (signature fits put the WS >= 10 set at
+~0.75 artefact). After scoring, Walker now fits per cell and per variant type (`estimate_artefact_model`):
+
+- **Model**: each scored candidate is a true mutation (prior 1 - π; ALT on every copy of its haplotype, reads under
+  the noise model) or an artefact (prior π) on a fraction φ of the copies, with φ drawn from a discrete distribution
+  on 0.1 ... 0.9 (pseudo-count 0.5 per grid point). The per-block likelihoods are exactly those of `ws_haplotype`
+  (orientations with ALT, the other haplotype under the noise model); blocks multiply. π and the φ weights are fitted
+  by EM over the candidates (`candidate = yes`, >= 1 informative block; >= `--artefact-model-min-candidates`, default
+  50; indels with fewer use the SNV fit). Not with `--legacy-scoring` or `--no-ghet-pooling`; off with
+  `--no-artefact-model`.
+- **Outputs**: `P_artefact` (posterior with the learned prior; VCF FORMAT `WSP`), `WS_learned` (WS with the learned φ
+  distribution, equal priors), txt column `block_counts` (fragments per haplotype block and w: enough to re-fit
+  offline); header `##walkerArtefactModel`; qc.tsv `artefact_model_*`, `*_expected_true_among_scored_candidates`,
+  `*_supported_posterior(_expected_fdr)`, `*_supported_ws_expected_fdr`, `burden_snvs_posterior(_low/_high)`; burden
+  table column `M_posterior` (sum of 1 - P_artefact per c) and a pooled rate weighted by 1 - P_artefact; QC page
+  "Learned artefact model" (φ distribution, posterior by WS class, expected FDR vs calls, model vs signature share per
+  P_artefact band with `--signature-check ARTEFACT,TRUE`).
+- **WS and the PTATO thresholds are unchanged.** "Supported (posterior)" (`--posterior-supported`, default 0.1) is
+  reported in the QC only, until the new test cells.
+- **Test cell** (re-scored from run D; `walker_side_by_side/analysis/*.preview_noise_model.walker.qc.pdf`): SNV prior
+  π = 0.80, φ mostly 0.5-0.6 (weights 0.36 / 0.37, tail to 0.7-0.9; mean 0.58); log-likelihood +23 over φ = 0.5 only
+  (8 extra parameters). Indels: π = 0.98, φ mostly 0.3-0.4. Expected true mutations among the 712 scored candidate
+  SNVs: 143. WS >= 10 (101 SNVs): expected FDR 0.23; P_artefact <= 0.1: 15 SNVs, expected FDR 0.07. Burden weighted by
+  1 - P_artefact: 610 (95% 447-797) vs 804 pooled.
+- **Calibration against signatures** (NNLS: PTA_f_proposed + the dataset signatures SBS1, SBSblood, SBS17a/b,
+  SBS18, SBS37, SBS86, SBS87; SBS30 left out because its cosine with PTA_f_proposed is 0.89): the artefact share
+  falls with P_artefact (0.59 / 0.86 / 0.86 / 0.93 / 0.92 for P < 0.2 / 0.2-0.5 / 0.5-0.9 / 0.9-0.99 / >= 0.99;
+  WS >= 10: 0.74), so the model points the right way. In the lowest band it is above the model (0.59 vs 0.12):
+  artefacts on (nearly) all copies of their haplotype look exactly like true mutations, so P_artefact and its FDR
+  are **lower bounds**. The size of the gap depends on the signature set (with SBS30 in the fit it disappears, because
+  SBS30 takes the artefact mutations) and n = 35 there. The confident band carries SBS86 / SBS87 / SBS18.
+- **Burden context**: PQD6GTDBBAE9 is a B cell from the chemotherapy relapse (~4.5 years), not from diagnosis, so the
+  untreated expectation (~100-200 SNVs at age 4) does not apply directly: treatment (e.g. thiopurines, SBS87) adds
+  mutations. The diagnosis B cells of the 8-cell test give the untreated baseline.
+- **Signature numbers in the earlier PDFs** were recomputed on 2026-12-01 with the dataset set (they used COSMIC
+  SBS1/5/9): 2.2.0 "true" set 0.78 artefact-like (was 0.86), 3.0.0 WS 10-20: 0.81 (0.83), WS >= 20: 0.46 (0.37),
+  supported: 0.74-0.77 (0.78). Conclusions unchanged.
+- Communication PDF: `docs/Walker_3.0.0_artefact_model.pdf` (script `docs/make_artefact_model_report.py`).
+
 ## 6a. Comparison with LiRA's code (`parklab/LiRA`)
 
 Same as LiRA: fragment = read name (mates combined; disagreeing mates excluded); gHets = het in the bulk/normal and
@@ -106,7 +201,9 @@ classes moved from hard-coded values (1000 / 1 in `ptatoCutoff.R`, 1 in `ptatoFi
 
 ## 8. Validation so far
 
-- 29 unit and synthetic-fixture tests (Walker), including the haplotype-specific model (label symmetry, other
+- 37 unit and synthetic-fixture tests (Walker; 2026-11-30: + orientation monotonicity, noise mixture score, EM
+  recovery of ε / q / w, gHet QC; 2026-12-01: posterior = WS with φ = 0.5 and equal priors, blocks multiply, EM recovery
+  of π and the φ distribution with calibrated posteriors, artefact-model outputs on the fixture), including the haplotype-specific model (label symmetry, other
   haplotype cancels, artefact fraction), the fixed-p fit and the signature comparison; cis/trans symmetry, artefact, mate-only linkage, overlapping mates,
   supplementary alignments, insertion and deletion classification, bin boundaries, MAPQ-0 reads, ε estimate,
   phased-VCF agreement, 96-channel contexts, exact power map on a fixture block, recovery of T and p by the burden
@@ -114,8 +211,8 @@ classes moved from hard-coded values (1000 / 1 in `ptatoCutoff.R`, 1 in `ptatoFi
   agreement with Walker 2.2.0 when all 2.x switches are set (where 2.2.0 had no bug).
 - PTATO: R tests pass (incl. new tests for the threshold arguments); the Nextflow stub run is to be repeated after the
   latest fixes.
-- **Not yet done**: a run on real data. Expected effects there: more candidates scored (mate linkage, gHets from the
-  normal, pooling), a different WS distribution, different Walker-half cutoffs.
+- Real data: side-by-side test on one cell (2026-11-27; section 6b). To do: re-run with the noise model, more cells
+  (normal and tumour).
 
 ## 9. Open items
 

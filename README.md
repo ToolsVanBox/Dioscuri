@@ -16,11 +16,16 @@ haplotype a true mutation shows ALT on every fragment (REF only at the backgroun
 only part of the fragments. On the other haplotype both show REF. The other haplotype's fragments are therefore
 equally likely under both hypotheses and carry no evidence - as in LiRA, where composite coverage is the ALT reads on
 the mutated haplotype and discordant reads are its REF reads. Per haplotype block, with a = ALT and r = REF fragments
-per haplotype, four models are compared with equal priors (haplotype h mutated, for both h):
+per haplotype, two models are compared with equal priors for each haplotype h that carries at least one ALT fragment
+(the candidate was called from ALT reads, so "mutation on the haplotype without ALT, every ALT fragment an error" is
+not scored; with ALT on both haplotypes both orientations are):
 
 - true h: ALT on h at 1 - ε, REF on h at ε; the other haplotype ALT at ε;
 - artefact h: ALT on h at φ (`--artefact-fraction`, default 0.5 = LiRA's expectation for lesion-derived artefacts),
   REF at 1 - φ; the other haplotype ALT at ε.
+
+With the noise mixture (below) "at ε" becomes "at ε on a clean locus, at q on a noisy one", the locus being noisy with
+probability w (depending on the link's depth and distance), in the true model and for the other haplotype.
 
 WS = -10·log10 P(artefact | data). About 5 ALT fragments on the mutated haplotype without REF there give WS ≈ 15; one
 REF fragment there with one ALT gives WS ≈ 0.03-0.3 (ε 0.001-0.01). Artefacts in (nearly) all copies of a haplotype (φ ≈ 1, the first
@@ -41,9 +46,39 @@ sequencing errors at either site, chimeric fragments, mismapping) - the same kin
 candidate-gHet link. Pairs are taken from every `--epsilon-stride`-th gHet; a pair is used when it has at least
 `--epsilon-min-fragments` fragments, both haplotypes are seen on its majority diagonal (excludes false hets and
 allelic dropout) and its minor fraction is at most `--epsilon-max-pair-discordance` (excludes copy-number and
-mapping problems). ε = (minor + 0.5) / (fragments + 1), bounded by `--epsilon-min`/`--epsilon-max`. With fewer than
-`--epsilon-min-pairs` usable pairs Walker falls back to `--epsilon-fixed`. Every score is also computed with
-`--epsilon-fixed` so that the QC report can show the effect of the per-cell value.
+mapping problems). The single pooled estimate is ε = (minor + 0.5) / (fragments + 1), bounded by
+`--epsilon-min`/`--epsilon-max` (`--noise-model single`; always reported as `epsilon_single` and used for
+`WS_single_epsilon`). With fewer than `--epsilon-min-pairs` usable pairs Walker falls back to `--epsilon-fixed`. Every
+score is also computed with `--epsilon-fixed` (`WS_fixed_epsilon`).
+
+**gHet QC.** A gHet with at least `--ghet-qc-min-pairs` (3) judged pairs (>= `--epsilon-min-fragments` fragments), of
+which at least `--ghet-qc-bad-share` (50%) are discordant (>= 2 minor fragments and minor fraction
+> `--ghet-qc-pair-discordance`, 5%), is out of step with its neighbours (false het call, copy number, paralogous
+sequence, disturbed region) and is not used: genome-wide from the pass-1 pairs, and locally from the fragments in each
+candidate's window. `--no-ghet-qc` switches it off.
+
+**Noise mixture (default, `--noise-model mixture`).** In PTA data the pair discordance is not one number: it rises with
+depth (over-amplified regions) and with the distance between the two sites (template switching between the homologues,
+chimeras). Walker therefore fits, per cell and on the pairs after gHet QC, P(k discordant of n) =
+(1 - w) Bin(k; n, ε) + w Bin(k; n, q) with logit w = a + b ln(depth) + c distance (EM; depth and distance capped at the
+pairs' 99th percentiles). ε is the clean-locus rate, q the rate at noisy loci, w the share of noisy loci for a link
+with that depth and distance. In scoring, each haplotype block uses w at its total fragment count and its distance to
+the nearest gHet. Without a distinct noisy component (mean w < 0.5% or q < 3ε) Walker uses one ε from the pairs after
+gHet QC. The QC report compares observed and model discordance per depth and distance bin.
+
+**Learned artefact model (after scoring).** WS fixes φ at 0.5 and gives artefacts and true mutations equal priors.
+After all candidates are scored, Walker fits per cell and variant type a mixture over the scored candidates
+(`candidate = yes`, at least one informative block): a true mutation (prior 1 - π) or an artefact (prior π) on a
+fraction φ of its haplotype's copies, φ from a discrete distribution on 0.1 ... 0.9 (EM; pseudo-count 0.5 per grid
+point). Per block the likelihoods are those of WS (same orientations, same noise model); several blocks multiply.
+Outputs per candidate: `P_artefact` (posterior with the learned prior; VCF `WSP`) and `WS_learned` (WS with the
+learned φ distribution and equal priors). With φ fixed at 0.5 and π = 0.5 the posterior equals the WS probability.
+Artefacts on (nearly) all copies of their haplotype (φ ≈ 1) look exactly like true mutations, so the grid stops at 0.9
+and `P_artefact` and the expected FDR derived from it are lower bounds; the QC report compares them with a
+signature-based artefact share (`--signature-check`). The fit needs `--artefact-model-min-candidates` (50) candidates
+(indels with fewer use the SNV fit); not with `--legacy-scoring` or `--no-ghet-pooling`; off with
+`--no-artefact-model`. WS and its classes are unchanged; "supported (posterior)" (`--posterior-supported`, 0.1) is a
+QC-report class for now.
 
 ## Mutation burden (`--burden`)
 
@@ -68,10 +103,13 @@ A rate estimate after LiRA (Bohrson et al. 2019, Methods: power estimation, aggr
   shows c ALT and no REF fragments with probability 0.5^c, so the free p estimates the typical artefact fraction; p near
   0.5 with similar T values indicates a robust estimate (the short c range at 10-12x makes the free fit less stable).
   Burden = rate x 2 x autosomal bp (autosomal SNVs per diploid genome).
+- **Posterior-weighted rate** (with the learned artefact model): M_c replaced by the expected number of true variants,
+  the sum of 1 - P_artefact over the same candidates (`M_posterior` in the burden table), pooled over c >=
+  `--burden-min-c` (`burden_snvs_posterior`). Removes the artefacts the model can see; haplotype-clonal artefacts remain.
 
 The estimate covers the candidate SNVs that reach Walker: losses upstream (joint-calling QUAL, GQ, VAF, minimum ALT
 reads) are not included, so it is a lower bound unless corrected with a separate sensitivity estimate (e.g. germline-het
-sensitivity). Outputs: QC TSV `burden_*` metrics, `<prefix>.walker.burden.txt` (`-f txt`), QC page 7 (`-f pdf`).
+sensitivity). Outputs: QC TSV `burden_*` metrics, `<prefix>.walker.burden.txt` (`-f txt`), the QC burden page (`-f pdf`).
 
 ## Usage
 
@@ -91,15 +129,22 @@ Contig names must be the same in all inputs (Walker warns when somatic contigs a
 | `--max-insert` | 1000 | window for mates and gHets (bp) |
 | `--no-mate-linkage` | off | same-read linkage only (2.x) |
 | `--include-improper-pairs` | off | also use reads that are not in a proper pair (2.x) |
-| `--epsilon` | `auto` | per-cell estimate, or a fixed number |
+| `--epsilon` | `auto` | per-cell estimate, or a fixed number (one ε, no mixture) |
 | `--epsilon-fixed` | 0.001 | fallback and QC comparison |
+| `--noise-model` | `mixture` | `mixture`: clean/noisy loci, share depending on depth and distance; `single`: one pooled ε (before 2026-11-30) |
+| `--no-ghet-qc` | off | keep gHets that are discordant with most of their neighbours |
+| `--ghet-qc-min-pairs` / `--ghet-qc-pair-discordance` / `--ghet-qc-bad-share` | 3 / 0.05 / 0.5 | gHet QC (above) |
 | `--legacy-scoring` | off | 2.x scoring (base qualities as counts, probabilities 1e-3/0.5/0.9, uninformative gHets in the mean; numerically stable) |
 | `--phased-vcf` | none | phased VCF(s) (e.g. SHAPEIT) to compare read-based and statistical phase in the QC report |
 | `--reference` | none | indexed FASTA; enables the 96-channel profiles in the QC report |
 | `--profile-min-fragments` | 3 | informative fragments needed to call a variant "contradicted" in the profiles |
 | `--profile-min-variants` | 20 | supported and contradicted SNVs needed to estimate the artefact share of the unscored candidates |
 | `--qc-ws-low` / `--qc-ws-high` | 1 / 10 | class boundaries in the QC report |
-| `--artefact-fraction` | 0.5 | φ of the artefact model |
+| `--artefact-fraction` | 0.5 | φ of the artefact model in WS |
+| `--no-artefact-model` | off | do not fit the learned artefact model (no `P_artefact`, `WS_learned`) |
+| `--artefact-model-min-candidates` | 50 | scored candidates needed to fit a variant type (indels with fewer use the SNV fit) |
+| `--posterior-supported` | 0.1 | P_artefact at or below this = "supported (posterior)" in the QC report (provisional) |
+| `--signature-check` | none | `ARTEFACT,TRUE1[,TRUE2...]` columns of `--signatures` (artefact first, then the signatures expected for true mutations, e.g. `PTA_f_proposed,SBS1,SBSblood,SBS18,SBS86,SBS87`): NNLS artefact share per P_artefact band; true signatures with cosine > 0.8 to the artefact (e.g. SBS30) are flagged |
 | `--known-info` | none | INFO key of known population variants (e.g. `GNOMAD_COMMON`): scored, but not candidates in the QC profiles and the burden (PTATO passes it) |
 | `--signatures` / `--signatures-exclude` | none | reference 96-channel signatures (TSV, `channel` column) compared with the Walker classes in the QC report (needs `--reference`) |
 | `--burden` | off | LiRA-style rate / burden estimate (see above) |
@@ -119,12 +164,12 @@ gHets are biallelic SNVs, heterozygous in the gHet sample.
 
 | File | Content |
 |---|---|
-| `<prefix>.walker.vcf` (`-f vcf`) | the somatic VCF, every record exactly once, with FORMAT `WS`, `WSN` (informative gHets), `WSF` (informative fragments), `WSD` (discordant fraction) for scored cells; header lines `##walkerVersion`, `##walkerCommand`, `##walkerEpsilon` |
+| `<prefix>.walker.vcf` (`-f vcf`) | the somatic VCF, every record exactly once, with FORMAT `WS`, `WSN` (informative gHets), `WSF` (informative fragments), `WSD` (discordant fraction), `WSP` (P_artefact, learned artefact model) for scored cells; header lines `##walkerVersion`, `##walkerCommand`, `##walkerEpsilon`, `##walkerArtefactModel` |
 | `<prefix>.walker.bed` (`-f bed`) | chrom, start, end, sample, WS of scored candidates |
-| `<prefix>.walker.txt` (`-f txt`) | one row per candidate and cell, with header: counts, WS, WS with the fixed ε, fragments on the same read / mate only, nearest gHet, VAF, per-gHet `pos:cis/trans/other:score` |
+| `<prefix>.walker.txt` (`-f txt`) | one row per candidate and cell, with header: counts, WS, WS with the fixed ε and with the single pooled ε, gHets that failed QC, the noisy-locus share used (`noise_w`), `WS_learned` and `P_artefact`, `block_counts` (h0ALT,h0REF,h1ALT,h1REF,w per haplotype block), fragments on the same read / mate only, nearest gHet, VAF, per-gHet `pos:Ra,Rr,Aa,Ar,o:score` (score `qc` = gHet failed QC) |
 | `<prefix>.walker.pairs.txt` (`-f txt`) | the gHet pairs used for ε: allele-combination counts, phased-VCF orientation, status |
 | `<prefix>.walker.qc.tsv` (always) | QC metrics per cell (`sample`, `metric`, `value`) |
-| `<prefix>.walker.qc.pdf` (`-f pdf`) | QC report, 5 pages per cell: summary; background discordance (pair discordance, against fragment count and distance, agreement with the phased VCF); impact of the per-cell ε (score scatter, class-change table, score curves, distributions); Walker scores (distribution, against VAF and fragments, discordant fraction with the LiRA expectations); informativeness (scored fraction against distance to the nearest gHet with and without mate linkage, fragments on the same read vs mate only, per chromosome, gHets per candidate); with `--reference` a 6th page: 96-channel profiles of the candidate SNVs that are supported, contradicted, unscored and all, cosine similarities (also against the fixed-ε classes) and an indicative artefact share of the unscored candidates (least-squares mixture of the contradicted and supported profiles); with `--signatures` a further page: the reference signatures, their cosine similarity with each class and the artefact share of the unscored candidates with each signature as the artefact profile |
+| `<prefix>.walker.qc.pdf` (`-f pdf`) | QC report per cell: overview (noise model, classes, burden headline, profile summary, warnings); background discordance (pairs by discordance and QC status, observed vs model by depth and distance, fitted share of noisy loci); impact of the noise model (WS vs single ε, class counts for fixed / single / model, score curves, WS vs depth); learned artefact model (φ distribution, posterior by WS class, expected FDR vs number of calls, model vs signature share); Walker scores (distribution, against VAF and fragments, discordant fraction with the LiRA expectations); informativeness; with `--reference` 96-channel profiles by class (shared y-axis); with `--signatures` the reference signatures and their cosine with each class; with `--burden` the rate by composite coverage (headline: pooled rate and p = 0.5 fit; free-p fit as a diagnostic with a warning when it collapses; c without SNVs as upper bounds) |
 
 ## Tests
 

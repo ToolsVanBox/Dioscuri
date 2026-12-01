@@ -77,7 +77,7 @@ class TestScoring(unittest.TestCase):
     def test_scale(self):
         # 5 ALT fragments on the mutated haplotype, no REF there: WS ~15
         e = 1e-3
-        p_fp = (0.5 ** 5 + e ** 5) / ((1 - e) ** 5 + 0.5 ** 5 + 2 * e ** 5)
+        p_fp = 0.5 ** 5 / ((1 - e) ** 5 + 0.5 ** 5)      # one orientation: the haplotype with the ALT fragments
         self.assertAlmostEqual(walker.ws_haplotype(5, 0, 0, 0, e), -10 * math.log10(p_fp), places=6)
         self.assertAlmostEqual(walker.ws_haplotype(5, 0, 0, 0, e), 15.16, places=2)
         self.assertGreater(walker.ws_haplotype(30, 0, 0, 0, 0.01), walker.ws_haplotype(10, 0, 0, 0, 0.01))
@@ -97,6 +97,134 @@ class TestScoring(unittest.TestCase):
     def test_artefact_fraction(self):
         # a lower assumed artefact fraction makes ALT-only evidence more convincing
         self.assertGreater(walker.ws_haplotype(4, 0, 0, 4, 0.01, phi=0.25), walker.ws_haplotype(4, 0, 0, 4, 0.01))
+
+    def test_orientation_monotonic(self):
+        # only the haplotype with ALT fragments can be the mutated one: more ALT never lowers the score
+        # (scoring "mutation on the other haplotype, all ALT fragments errors" lifted 1 ALT + 2 REF above 3 ALT + 2 REF)
+        for e in (0.001, 0.0045, 0.0445):
+            for r in (0, 1, 2, 3):
+                ws = [walker.ws_haplotype(a, r, 0, 0, e) for a in range(1, 31)]
+                self.assertTrue(all(y >= x - 1e-9 for x, y in zip(ws, ws[1:])), (e, r))
+        self.assertEqual(walker.ws_haplotype(0, 3, 0, 5, 0.01), 0.0)
+        self.assertLess(walker.ws_haplotype(1, 2, 0, 0, 0.0445), 0.5)
+        # ALT on both haplotypes: both orientations scored, still symmetric
+        self.assertAlmostEqual(walker.ws_haplotype(6, 0, 2, 4, 0.01), walker.ws_haplotype(2, 4, 6, 0, 0.01))
+
+    def test_noise_mixture_score(self):
+        e, q = 0.004, 0.16
+        for args in ((5, 0, 0, 3), (9, 1, 0, 4), (12, 3, 1, 9)):
+            self.assertAlmostEqual(walker.ws_haplotype(*args, e, 0.5, 0.0, q), walker.ws_haplotype(*args, e))
+        # a noisy locus makes REF fragments on the mutated haplotype more plausible for a true variant ...
+        self.assertGreater(walker.ws_haplotype(10, 2, 0, 0, e, 0.5, 0.3, q), walker.ws_haplotype(10, 2, 0, 0, e))
+        self.assertGreater(walker.ws_haplotype(10, 2, 0, 0, e, 0.5, 0.3, q), walker.ws_haplotype(10, 2, 0, 0, e, 0.5,
+                                                                                                    0.05, q))
+        # ... and clean evidence slightly less conclusive
+        self.assertLess(walker.ws_haplotype(10, 0, 0, 0, e, 0.5, 0.3, q), walker.ws_haplotype(10, 0, 0, 0, e))
+        # an artefact (half of the fragments REF) stays contradicted
+        self.assertLess(walker.ws_haplotype(6, 6, 0, 0, e, 0.5, 0.5, q), 1)
+        # the other haplotype still carries no evidence
+        self.assertAlmostEqual(walker.ws_haplotype(4, 1, 0, 0, e, 0.5, 0.2, q),
+                               walker.ws_haplotype(4, 1, 0, 9, e, 0.5, 0.2, q), places=6)
+
+    def test_noise_fit_recovers_parameters(self):
+        import random
+        rnd = random.Random(5)
+        coef = (-4.5, 0.9, 2.5)
+        eps, q = 0.004, 0.15
+        agg = {}
+        for _ in range(30000):
+            n, d = rnd.randint(4, 40), rnd.randint(20, 450)
+            x1, x2 = walker.noise_features(n, d)
+            w = 1 / (1 + math.exp(-(coef[0] + coef[1] * x1 + coef[2] * x2)))
+            p = q if rnd.random() < w else eps
+            k = sum(rnd.random() < p for _ in range(n))
+            key = (n, k, d // 25 * 25 + 12)
+            agg[key] = agg.get(key, 0) + 1
+        cfg = {'epsilon_min': 1e-4, 'epsilon_max': 0.2}
+        fit = walker.fit_noise_mixture([k + (c,) for k, c in agg.items()], cfg)
+        self.assertAlmostEqual(fit['eps'], eps, delta=0.0015)
+        self.assertAlmostEqual(fit['q'], q, delta=0.02)
+        nz = {'w_coef': fit['w_coef']}
+        for n, d in ((8, 100), (30, 300)):
+            x1, x2 = walker.noise_features(n, d)
+            true_w = 1 / (1 + math.exp(-(coef[0] + coef[1] * x1 + coef[2] * x2)))
+            self.assertAlmostEqual(walker.noise_w(nz, n, d), true_w, delta=0.04)
+
+    def test_posterior_matches_ws(self):
+        # with phi fixed at 0.5 and equal priors, the posterior is exactly the WS probability
+        noise = {'eps': 0.004, 'q': 0.16}
+        model = {'prior': 0.5, 'weights': [1.0], 'phis': (0.5,)}
+        for counts, w in (((5, 0, 0, 3), 0.0), ((9, 1, 0, 4), 0.1), ((3, 3, 1, 9), 0.3), ((2, 4, 6, 0), 0.05)):
+            ll = walker.candidate_logliks([counts + (w,)], noise, (0.5,))
+            p, ws_l = walker.artefact_posterior(ll, model)
+            ws = walker.ws_haplotype(*counts, noise['eps'], 0.5, w, noise['q'])
+            self.assertAlmostEqual(ws_l, ws, places=6)
+            self.assertAlmostEqual(-10 * math.log10(p), ws, places=6)
+        # no ALT fragment: no evidence
+        self.assertIsNone(walker.candidate_logliks([(0, 3, 0, 2, 0.0)], noise, (0.5,)))
+        # two independent blocks multiply: posterior odds = product of the per-block likelihood ratios (prior 0.5)
+        b1, b2 = (4, 0, 0, 2, 0.0), (3, 1, 0, 3, 0.0)
+        o = []
+        for blocks in ([b1], [b2], [b1, b2]):
+            p, _ = walker.artefact_posterior(walker.candidate_logliks(blocks, noise, (0.5,)), model)
+            o.append(p / (1 - p))
+        self.assertAlmostEqual(o[2], o[0] * o[1], places=9)
+
+    def test_artefact_model_recovers_parameters(self):
+        import random
+        rnd = random.Random(11)
+        noise = {'eps': 0.004, 'q': None}
+        phis = walker.ARTEFACT_PHI_GRID
+        true_w = {0.5: 0.6, 0.7: 0.4}
+        data, truth = [], []
+        for _ in range(3000):
+            n = rnd.randint(2, 25)
+            art = rnd.random() < 0.8
+            if art:
+                phi = 0.5 if rnd.random() < true_w[0.5] else 0.7
+                p_alt = phi
+            else:
+                p_alt = 1 - noise['eps']
+            a = sum(rnd.random() < p_alt for _ in range(n))
+            if a == 0:
+                continue
+            data.append(walker.candidate_logliks([(a, n - a, 0, rnd.randint(0, 12), 0.0)], noise, phis))
+            truth.append(art)
+        fit = walker.fit_artefact_model(data, phis)
+        self.assertTrue(fit['converged'])
+        self.assertAlmostEqual(fit['prior'], sum(truth) / len(truth), delta=0.04)
+        w = dict(zip(phis, fit['weights']))
+        self.assertGreater(w[0.5] + w[0.4] + w[0.6], 0.45)
+        self.assertGreater(w[0.7] + w[0.6] + w[0.8], 0.3)
+        mean_phi = sum(p * x for p, x in zip(phis, fit['weights']))
+        self.assertAlmostEqual(mean_phi, 0.5 * 0.6 + 0.7 * 0.4, delta=0.05)
+        # calibration: mean posterior = share of artefacts, within bands as well
+        model = dict(fit, phis=phis)
+        post = [walker.artefact_posterior(ll, model)[0] for ll in data]
+        self.assertAlmostEqual(sum(post) / len(post), sum(truth) / len(truth), delta=0.03)
+        low = [t for p, t in zip(post, truth) if p < 0.2]
+        self.assertLess(sum(low) / len(low), 0.2)
+
+    def test_nnls_signature_share(self):
+        a = walker.normalise([1.0 if i % 3 == 0 else 0.1 for i in range(96)])
+        b = walker.normalise([1.0 if i % 3 == 1 else 0.1 for i in range(96)])
+        c = walker.normalise([1.0 if i % 3 == 2 else 0.1 for i in range(96)])
+        mix = walker.normalise([0.3 * x + 0.5 * y + 0.2 * z for x, y, z in zip(a, b, c)])
+        share, fit = walker.signature_fit_share(mix, a, [b, c])
+        self.assertAlmostEqual(share, 0.3, places=3)
+        self.assertAlmostEqual(fit, 1.0, places=6)
+        # a profile that is pure "true" gets no artefact weight (non-negativity)
+        self.assertAlmostEqual(walker.signature_fit_share(b, a, [b, c])[0], 0.0, places=6)
+        chk = {'artefact': ('A', a), 'true': [('B', b), ('A2', a)]}
+        self.assertEqual([n for n, _ in walker.signature_check_collinear(chk)], ['A2'])
+
+    def test_ghet_qc_flags(self):
+        cfg = {'epsilon_min_fragments': 4, 'ghet_qc_min_pairs': 3, 'ghet_qc_pair_discordance': 0.05,
+               'ghet_qc_bad_share': 0.5}
+        edges = [('X', 'a', 10, 3), ('X', 'b', 12, 4), ('X', 'c', 10, 0),      # X: 2 of 3 pairs discordant
+                 ('Y', 'd', 10, 3), ('Y', 'e', 10, 0), ('Y', 'f', 10, 1),      # Y: 1 of 3 (1 minor is not enough)
+                 ('Z', 'g', 10, 5), ('Z', 'h', 3, 3)]                          # Z: one judged pair only
+        self.assertEqual(walker.flag_ghets(edges, cfg), {'X'})
 
     def test_legacy_no_underflow(self):
         # Walker 2.2.0 returned 0 here (all three likelihoods underflow to 0.0)
@@ -198,7 +326,12 @@ class TestFixtures(unittest.TestCase):
     def test_epsilon_estimate(self):
         qc = read_qc(self.run_walker('default') + '.walker.qc.tsv')
         e = self.exp['epsilon']
-        self.assertEqual(qc['epsilon_status'], 'estimated')
+        # one discordant fragment in every 5th pair: no distinct noisy component, so the noise model falls back to one
+        # epsilon (pairs after gHet QC; no gHet fails QC here) = the single pooled estimate
+        self.assertEqual(qc['epsilon_single_status'], 'estimated')
+        self.assertEqual(qc['noise_model'], 'single')
+        self.assertEqual(int(qc['ghets_qc_flagged']), 0)
+        self.assertAlmostEqual(float(qc['epsilon_single']), e['estimate'], places=5)
         self.assertEqual(int(qc['ghet_pairs_usable']), e['pairs_usable'])
         self.assertEqual(int(qc['ghet_pairs_one_haplotype']), e['pairs_one_haplotype'])
         self.assertEqual(int(qc['ghet_pairs_high_discordance']), e['pairs_high_discordance'])
@@ -297,6 +430,8 @@ class TestFixtures(unittest.TestCase):
         # discordance-free candidate SNVs with c >= 2: S1, S2, S4, S5, S6, S12, S14, S15
         self.assertEqual(int(qc['burden_variants_with_composite_c']), 8)
         self.assertGreater(float(qc['burden_snvs_pooled']), 0)
+        self.assertEqual(qc['burden_snvs'], qc['burden_snvs_pooled'])     # headline = pooled rate
+        self.assertIn('burden_free_p_warning', qc)
         with open(prefix + '.walker.burden.txt') as f:
             rows = [line.split('\t') for line in f.read().splitlines()[1:]]
         self.assertEqual(sum(int(r[2]) for r in rows), 8)
@@ -389,11 +524,44 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(int(r['n_cis']), self.exp['S16']['normal_n_cis'])
         self.assertNotEqual(r['WS'], 'NA')
 
+    def test_artefact_model_outputs(self):
+        prefix = self.run_walker('artefact', '--artefact-model-min-candidates', '3')
+        txt = read_txt(prefix + '.walker.txt')
+        vcf, _ = read_vcf(prefix + '.walker.vcf')
+        qc = read_qc(prefix + '.walker.qc.tsv')
+        self.assertEqual(qc['artefact_model_SNV_status'], 'fitted')
+        prior = float(qc['artefact_model_SNV_prior'])
+        self.assertTrue(0 < prior < 1)
+        n = 0
+        for pos, r in txt.items():
+            if r['block_counts'] == '.':
+                self.assertEqual(r['P_artefact'], 'NA')
+                continue
+            n += 1
+            p = float(r['P_artefact'])
+            self.assertTrue(0 <= p <= 1)
+            self.assertAlmostEqual(float(vcf[pos]['WSP']), p, delta=1e-4)
+            # block counts reproduce the pooled counts and the WS (single block)
+            blocks = [tuple(float(x) for x in b.split(',')) for b in r['block_counts'].split(';')]
+            if len(blocks) == 1:
+                a0, r0, a1, r1, w = blocks[0]
+                self.assertEqual(int(a0 + r0 + a1 + r1), int(r['mut_hap_alt']) + int(r['mut_hap_ref'])
+                                 + int(r['other_hap_alt']) + int(r['other_hap_ref']))
+        self.assertGreater(n, 3)
+        # clean evidence = low P_artefact; half the mutated haplotype REF = high P_artefact
+        self.assertLess(float(self.row(txt, 'S1')['P_artefact']), float(self.row(txt, 'S3')['P_artefact']))
+        # default minimum (50 candidates) not reached in the fixture: no fit, NA everywhere
+        qc0 = read_qc(self.run_walker('default') + '.walker.qc.tsv')
+        self.assertTrue(qc0['artefact_model_SNV_status'].startswith('too few candidates'))
+        self.assertTrue(all(r['P_artefact'] == 'NA' for r in read_txt(self.run_walker('default') + '.walker.txt')
+                            .values()))
+
     @unittest.skipUnless(HAVE_MPL, 'matplotlib not installed')
     def test_pdf(self):
         prefix = self.run_walker('pdf', '--reference', os.path.join(self.fx, 'ref.fa'), '--profile-min-variants', '1',
                                  '--signatures', os.path.join(self.fx, 'signatures.tsv'), '--signatures-exclude',
                                  'SBSblood', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
+                                 '--artefact-model-min-candidates', '3', '--signature-check', 'CT_ONLY,SBSblood,FLAT',
                                  formats=('vcf', 'pdf'))
         self.assertGreater(os.path.getsize(prefix + '.walker.qc.pdf'), 10_000)
 

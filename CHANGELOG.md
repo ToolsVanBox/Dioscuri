@@ -2,6 +2,37 @@
 
 ## 3.0.0 (in development)
 
+### 2026-12-01
+- **Learned artefact model** (default on; `--no-artefact-model`, `--artefact-model-min-candidates`,
+  `--posterior-supported`, `--signature-check`): per cell and variant type, EM over the scored candidates for the
+  artefact prior and the distribution of the artefact fraction φ (0.1-0.9); per candidate `P_artefact` (VCF `WSP`) and
+  `WS_learned`; txt `block_counts`; `##walkerArtefactModel`; qc.tsv `artefact_model_*`, expected true mutations and
+  expected FDR of the supported sets; posterior-weighted burden (`burden_snvs_posterior`, burden table `M_posterior`,
+  last column); new QC page. WS and its classes unchanged. Scoring is now done for all bins before writing (the model
+  needs every candidate of a cell).
+- QC overview: warnings in the right column, top 3 signatures only.
+- `--signature-check` takes the artefact signature and any number of true signatures (NNLS, pure Python); warns when
+  a true signature resembles the artefact signature (cosine > 0.8).
+- Docs: `Walker_3.0.0_artefact_model.pdf` (`make_artefact_model_report.py`); signature fits in the earlier PDFs use
+  the dataset signatures (no SBS30) instead of COSMIC SBS1/5/9.
+
+### 2026-11-30 (after the first real-data test)
+- **Noise mixture** (default; `--noise-model single` = previous behaviour): clean loci discordant at ε, noisy loci
+  (PTA chimeras, disturbed amplification) at q, share of noisy loci logistic in log depth and distance; fitted per cell
+  by EM on gHet pairs; used per haplotype block in the true-mutation model. The single pooled ε was dominated by deep
+  pairs and bad gHets (test cell: 0.0445 vs clean-locus ε 0.0041).
+- **gHet QC** (`--ghet-qc-min-pairs`, `--ghet-qc-pair-discordance`, `--ghet-qc-bad-share`, `--no-ghet-qc`): gHets
+  discordant with most of their neighbours are not used (genome-wide and per candidate window).
+- **Orientation fix** in `ws_haplotype`: only haplotypes with >= 1 ALT fragment can be the mutated one; WS is now
+  monotonic in the ALT count (before, 1 ALT + 2 REF scored higher than 3 ALT + 2 REF).
+- **Burden**: headline = pooled rate and p = 0.5 fit (`burden_snvs`, `burden_snvs_low/high`); free-p fit is a
+  diagnostic with `burden_free_p_warning`; d_c from pairs without QC-failed gHets (model fallback from the mixture).
+- **QC report redesigned**: overview page with warnings, noise-model calibration, impact page, shared y-axes for
+  profiles and signatures, minimum n per plotted bin, upper bounds for c without SNVs.
+- Outputs: txt columns `WS_single_epsilon`, `ghets_qc_failed`, `noise_w`; per-gHet score `qc`; `##walkerEpsilon` with
+  model and parameters; qc.tsv keys `noise_*`, `ghets_qc_flagged`, `ghet_pairs_after_qc`, `epsilon_single`,
+  `*_single_epsilon`, `*_class_changed_vs_single_epsilon`.
+
 WS values are on a new scale and are not comparable with 2.x. Thresholds used downstream (PTATO `ptatoCutoff.R`:
 supported WS >= 1000, contradicted WS < 1) must be re-derived; about 5 concordant fragments now give WS ≈ 15.
 
