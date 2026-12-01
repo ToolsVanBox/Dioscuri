@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Walker tests (unittest, no extra packages beyond pysam; matplotlib for the PDF test).
+Dioscuri tests (unittest, no extra packages beyond pysam; matplotlib for the PDF test).
 
     python3 -m unittest discover -s tests -v
 
@@ -20,11 +20,11 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-WALKER = os.path.join(ROOT, 'walker.py')
+DIOSCURI = os.path.join(ROOT, 'dioscuri.py')
 sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
-import walker  # noqa: E402
+import dioscuri  # noqa: E402
 import make_fixtures  # noqa: E402
 
 HAVE_MPL = importlib.util.find_spec('matplotlib') is not None
@@ -63,8 +63,8 @@ def read_qc(path):
         return {m: v for _, m, v in (line.rstrip('\n').split('\t') for line in f)}
 
 
-def ws_of(fields):
-    v = fields.get('WS', '.')
+def ds_of(fields, key='DS'):
+    v = fields.get(key, '.')
     return None if v in ('.', '', None) else float(v)
 
 
@@ -72,59 +72,59 @@ class TestScoring(unittest.TestCase):
     def test_symmetric(self):
         # swapping the haplotype labels does not change the score
         for a, r, oa, orf in ((1, 0, 0, 3), (5, 0, 0, 5), (9, 2, 1, 7)):
-            self.assertAlmostEqual(walker.ws_haplotype(a, r, oa, orf, 0.01), walker.ws_haplotype(oa, orf, a, r, 0.01))
+            self.assertAlmostEqual(dioscuri.ds_haplotype(a, r, oa, orf, 0.01), dioscuri.ds_haplotype(oa, orf, a, r, 0.01))
 
     def test_scale(self):
-        # 5 ALT fragments on the mutated haplotype, no REF there: WS ~15
+        # 5 ALT fragments on the mutated haplotype, no REF there: DS ~15
         e = 1e-3
         p_fp = 0.5 ** 5 / ((1 - e) ** 5 + 0.5 ** 5)      # one orientation: the haplotype with the ALT fragments
-        self.assertAlmostEqual(walker.ws_haplotype(5, 0, 0, 0, e), -10 * math.log10(p_fp), places=6)
-        self.assertAlmostEqual(walker.ws_haplotype(5, 0, 0, 0, e), 15.16, places=2)
-        self.assertGreater(walker.ws_haplotype(30, 0, 0, 0, 0.01), walker.ws_haplotype(10, 0, 0, 0, 0.01))
-        self.assertLess(walker.ws_haplotype(3, 3, 0, 6, 0.01), 1)
+        self.assertAlmostEqual(dioscuri.ds_haplotype(5, 0, 0, 0, e), -10 * math.log10(p_fp), places=6)
+        self.assertAlmostEqual(dioscuri.ds_haplotype(5, 0, 0, 0, e), 15.16, places=2)
+        self.assertGreater(dioscuri.ds_haplotype(30, 0, 0, 0, 0.01), dioscuri.ds_haplotype(10, 0, 0, 0, 0.01))
+        self.assertLess(dioscuri.ds_haplotype(3, 3, 0, 6, 0.01), 1)
 
     def test_other_haplotype_carries_no_evidence(self):
         # REF fragments of the non-mutated haplotype hardly change the score (they cancel between the models);
-        # the 2.x / symmetric model counted them as support: 2 ALT + 8 other-haplotype REF gave WS ~30
+        # the 2.x / symmetric model counted them as support: 2 ALT + 8 other-haplotype REF gave DS ~30
         for e in (0.001, 0.01):
-            self.assertAlmostEqual(walker.ws_haplotype(2, 0, 0, 0, e), walker.ws_haplotype(2, 0, 0, 8, e), places=2)
-        self.assertLess(walker.ws_haplotype(2, 0, 0, 8, 0.01), 7)
+            self.assertAlmostEqual(dioscuri.ds_haplotype(2, 0, 0, 0, e), dioscuri.ds_haplotype(2, 0, 0, 8, e), places=2)
+        self.assertLess(dioscuri.ds_haplotype(2, 0, 0, 8, 0.01), 7)
 
     def test_epsilon_effect(self):
         # one REF fragment among 10 on the mutated haplotype is more plausible for a true variant at higher background
-        self.assertGreater(walker.ws_haplotype(9, 1, 0, 5, 0.05), walker.ws_haplotype(9, 1, 0, 5, 0.001))
+        self.assertGreater(dioscuri.ds_haplotype(9, 1, 0, 5, 0.05), dioscuri.ds_haplotype(9, 1, 0, 5, 0.001))
 
     def test_artefact_fraction(self):
         # a lower assumed artefact fraction makes ALT-only evidence more convincing
-        self.assertGreater(walker.ws_haplotype(4, 0, 0, 4, 0.01, phi=0.25), walker.ws_haplotype(4, 0, 0, 4, 0.01))
+        self.assertGreater(dioscuri.ds_haplotype(4, 0, 0, 4, 0.01, phi=0.25), dioscuri.ds_haplotype(4, 0, 0, 4, 0.01))
 
     def test_orientation_monotonic(self):
         # only the haplotype with ALT fragments can be the mutated one: more ALT never lowers the score
         # (scoring "mutation on the other haplotype, all ALT fragments errors" lifted 1 ALT + 2 REF above 3 ALT + 2 REF)
         for e in (0.001, 0.0045, 0.0445):
             for r in (0, 1, 2, 3):
-                ws = [walker.ws_haplotype(a, r, 0, 0, e) for a in range(1, 31)]
+                ws = [dioscuri.ds_haplotype(a, r, 0, 0, e) for a in range(1, 31)]
                 self.assertTrue(all(y >= x - 1e-9 for x, y in zip(ws, ws[1:])), (e, r))
-        self.assertEqual(walker.ws_haplotype(0, 3, 0, 5, 0.01), 0.0)
-        self.assertLess(walker.ws_haplotype(1, 2, 0, 0, 0.0445), 0.5)
+        self.assertEqual(dioscuri.ds_haplotype(0, 3, 0, 5, 0.01), 0.0)
+        self.assertLess(dioscuri.ds_haplotype(1, 2, 0, 0, 0.0445), 0.5)
         # ALT on both haplotypes: both orientations scored, still symmetric
-        self.assertAlmostEqual(walker.ws_haplotype(6, 0, 2, 4, 0.01), walker.ws_haplotype(2, 4, 6, 0, 0.01))
+        self.assertAlmostEqual(dioscuri.ds_haplotype(6, 0, 2, 4, 0.01), dioscuri.ds_haplotype(2, 4, 6, 0, 0.01))
 
     def test_noise_mixture_score(self):
         e, q = 0.004, 0.16
         for args in ((5, 0, 0, 3), (9, 1, 0, 4), (12, 3, 1, 9)):
-            self.assertAlmostEqual(walker.ws_haplotype(*args, e, 0.5, 0.0, q), walker.ws_haplotype(*args, e))
+            self.assertAlmostEqual(dioscuri.ds_haplotype(*args, e, 0.5, 0.0, q), dioscuri.ds_haplotype(*args, e))
         # a noisy locus makes REF fragments on the mutated haplotype more plausible for a true variant ...
-        self.assertGreater(walker.ws_haplotype(10, 2, 0, 0, e, 0.5, 0.3, q), walker.ws_haplotype(10, 2, 0, 0, e))
-        self.assertGreater(walker.ws_haplotype(10, 2, 0, 0, e, 0.5, 0.3, q), walker.ws_haplotype(10, 2, 0, 0, e, 0.5,
+        self.assertGreater(dioscuri.ds_haplotype(10, 2, 0, 0, e, 0.5, 0.3, q), dioscuri.ds_haplotype(10, 2, 0, 0, e))
+        self.assertGreater(dioscuri.ds_haplotype(10, 2, 0, 0, e, 0.5, 0.3, q), dioscuri.ds_haplotype(10, 2, 0, 0, e, 0.5,
                                                                                                     0.05, q))
         # ... and clean evidence slightly less conclusive
-        self.assertLess(walker.ws_haplotype(10, 0, 0, 0, e, 0.5, 0.3, q), walker.ws_haplotype(10, 0, 0, 0, e))
+        self.assertLess(dioscuri.ds_haplotype(10, 0, 0, 0, e, 0.5, 0.3, q), dioscuri.ds_haplotype(10, 0, 0, 0, e))
         # an artefact (half of the fragments REF) stays contradicted
-        self.assertLess(walker.ws_haplotype(6, 6, 0, 0, e, 0.5, 0.5, q), 1)
+        self.assertLess(dioscuri.ds_haplotype(6, 6, 0, 0, e, 0.5, 0.5, q), 1)
         # the other haplotype still carries no evidence
-        self.assertAlmostEqual(walker.ws_haplotype(4, 1, 0, 0, e, 0.5, 0.2, q),
-                               walker.ws_haplotype(4, 1, 0, 9, e, 0.5, 0.2, q), places=6)
+        self.assertAlmostEqual(dioscuri.ds_haplotype(4, 1, 0, 0, e, 0.5, 0.2, q),
+                               dioscuri.ds_haplotype(4, 1, 0, 9, e, 0.5, 0.2, q), places=6)
 
     def test_noise_fit_recovers_parameters(self):
         import random
@@ -134,39 +134,39 @@ class TestScoring(unittest.TestCase):
         agg = {}
         for _ in range(30000):
             n, d = rnd.randint(4, 40), rnd.randint(20, 450)
-            x1, x2 = walker.noise_features(n, d)
+            x1, x2 = dioscuri.noise_features(n, d)
             w = 1 / (1 + math.exp(-(coef[0] + coef[1] * x1 + coef[2] * x2)))
             p = q if rnd.random() < w else eps
             k = sum(rnd.random() < p for _ in range(n))
             key = (n, k, d // 25 * 25 + 12)
             agg[key] = agg.get(key, 0) + 1
         cfg = {'epsilon_min': 1e-4, 'epsilon_max': 0.2}
-        fit = walker.fit_noise_mixture([k + (c,) for k, c in agg.items()], cfg)
+        fit = dioscuri.fit_noise_mixture([k + (c,) for k, c in agg.items()], cfg)
         self.assertAlmostEqual(fit['eps'], eps, delta=0.0015)
         self.assertAlmostEqual(fit['q'], q, delta=0.02)
         nz = {'w_coef': fit['w_coef']}
         for n, d in ((8, 100), (30, 300)):
-            x1, x2 = walker.noise_features(n, d)
+            x1, x2 = dioscuri.noise_features(n, d)
             true_w = 1 / (1 + math.exp(-(coef[0] + coef[1] * x1 + coef[2] * x2)))
-            self.assertAlmostEqual(walker.noise_w(nz, n, d), true_w, delta=0.04)
+            self.assertAlmostEqual(dioscuri.noise_w(nz, n, d), true_w, delta=0.04)
 
     def test_posterior_matches_ws(self):
-        # with phi fixed at 0.5 and equal priors, the posterior is exactly the WS probability
+        # with phi fixed at 0.5 and equal priors, the posterior is exactly the DS probability
         noise = {'eps': 0.004, 'q': 0.16}
         model = {'prior': 0.5, 'weights': [1.0], 'phis': (0.5,)}
         for counts, w in (((5, 0, 0, 3), 0.0), ((9, 1, 0, 4), 0.1), ((3, 3, 1, 9), 0.3), ((2, 4, 6, 0), 0.05)):
-            ll = walker.candidate_logliks([counts + (w,)], noise, (0.5,))
-            p, ws_l = walker.artefact_posterior(ll, model)
-            ws = walker.ws_haplotype(*counts, noise['eps'], 0.5, w, noise['q'])
-            self.assertAlmostEqual(ws_l, ws, places=6)
+            ll = dioscuri.candidate_logliks([counts + (w,)], noise, (0.5,))
+            p, ds_l = dioscuri.artefact_posterior(ll, model)
+            ws = dioscuri.ds_haplotype(*counts, noise['eps'], 0.5, w, noise['q'])
+            self.assertAlmostEqual(ds_l, ws, places=6)
             self.assertAlmostEqual(-10 * math.log10(p), ws, places=6)
         # no ALT fragment: no evidence
-        self.assertIsNone(walker.candidate_logliks([(0, 3, 0, 2, 0.0)], noise, (0.5,)))
+        self.assertIsNone(dioscuri.candidate_logliks([(0, 3, 0, 2, 0.0)], noise, (0.5,)))
         # two independent blocks multiply: posterior odds = product of the per-block likelihood ratios (prior 0.5)
         b1, b2 = (4, 0, 0, 2, 0.0), (3, 1, 0, 3, 0.0)
         o = []
         for blocks in ([b1], [b2], [b1, b2]):
-            p, _ = walker.artefact_posterior(walker.candidate_logliks(blocks, noise, (0.5,)), model)
+            p, _ = dioscuri.artefact_posterior(dioscuri.candidate_logliks(blocks, noise, (0.5,)), model)
             o.append(p / (1 - p))
         self.assertAlmostEqual(o[2], o[0] * o[1], places=9)
 
@@ -174,7 +174,7 @@ class TestScoring(unittest.TestCase):
         import random
         rnd = random.Random(11)
         noise = {'eps': 0.004, 'q': None}
-        phis = walker.ARTEFACT_PHI_GRID
+        phis = dioscuri.ARTEFACT_PHI_GRID
         true_w = {0.5: 0.6, 0.7: 0.4}
         data, truth = [], []
         for _ in range(3000):
@@ -188,9 +188,9 @@ class TestScoring(unittest.TestCase):
             a = sum(rnd.random() < p_alt for _ in range(n))
             if a == 0:
                 continue
-            data.append(walker.candidate_logliks([(a, n - a, 0, rnd.randint(0, 12), 0.0)], noise, phis))
+            data.append(dioscuri.candidate_logliks([(a, n - a, 0, rnd.randint(0, 12), 0.0)], noise, phis))
             truth.append(art)
-        fit = walker.fit_artefact_model(data, phis)
+        fit = dioscuri.fit_artefact_model(data, phis)
         self.assertTrue(fit['converged'])
         self.assertAlmostEqual(fit['prior'], sum(truth) / len(truth), delta=0.04)
         w = dict(zip(phis, fit['weights']))
@@ -200,23 +200,61 @@ class TestScoring(unittest.TestCase):
         self.assertAlmostEqual(mean_phi, 0.5 * 0.6 + 0.7 * 0.4, delta=0.05)
         # calibration: mean posterior = share of artefacts, within bands as well
         model = dict(fit, phis=phis)
-        post = [walker.artefact_posterior(ll, model)[0] for ll in data]
+        post = [dioscuri.artefact_posterior(ll, model)[0] for ll in data]
         self.assertAlmostEqual(sum(post) / len(post), sum(truth) / len(truth), delta=0.03)
         low = [t for p, t in zip(post, truth) if p < 0.2]
         self.assertLess(sum(low) / len(low), 0.2)
 
     def test_nnls_signature_share(self):
-        a = walker.normalise([1.0 if i % 3 == 0 else 0.1 for i in range(96)])
-        b = walker.normalise([1.0 if i % 3 == 1 else 0.1 for i in range(96)])
-        c = walker.normalise([1.0 if i % 3 == 2 else 0.1 for i in range(96)])
-        mix = walker.normalise([0.3 * x + 0.5 * y + 0.2 * z for x, y, z in zip(a, b, c)])
-        share, fit = walker.signature_fit_share(mix, a, [b, c])
+        a = dioscuri.normalise([1.0 if i % 3 == 0 else 0.1 for i in range(96)])
+        b = dioscuri.normalise([1.0 if i % 3 == 1 else 0.1 for i in range(96)])
+        c = dioscuri.normalise([1.0 if i % 3 == 2 else 0.1 for i in range(96)])
+        mix = dioscuri.normalise([0.3 * x + 0.5 * y + 0.2 * z for x, y, z in zip(a, b, c)])
+        share, fit = dioscuri.signature_fit_share(mix, a, [b, c])
         self.assertAlmostEqual(share, 0.3, places=3)
         self.assertAlmostEqual(fit, 1.0, places=6)
         # a profile that is pure "true" gets no artefact weight (non-negativity)
-        self.assertAlmostEqual(walker.signature_fit_share(b, a, [b, c])[0], 0.0, places=6)
+        self.assertAlmostEqual(dioscuri.signature_fit_share(b, a, [b, c])[0], 0.0, places=6)
         chk = {'artefact': ('A', a), 'true': [('B', b), ('A2', a)]}
-        self.assertEqual([n for n, _ in walker.signature_check_collinear(chk)], ['A2'])
+        self.assertEqual([n for n, _ in dioscuri.signature_check_collinear(chk)], ['A2'])
+
+    def _sim_rows(self, purity, n=2500, prior=0.6, seed=7):
+        import random
+        rnd = random.Random(seed)
+        rows = []
+        for _ in range(n):
+            depth = rnd.randint(3, 25)
+            if rnd.random() < prior:
+                p_alt = (0.5 if rnd.random() < 0.7 else 0.65) * (1 - purity)
+            else:
+                p_alt = (1 - 0.004) * (1 - purity)
+            a = sum(rnd.random() < p_alt for _ in range(depth))
+            if a == 0:
+                continue
+            rows.append(('1', 0, {'kind': 'SNV', 'candidate': True, 'block_counts': [(a, depth - a, 0, rnd.randint(0, 10),
+                                                                                       0.0)]}))
+        return rows
+
+    def test_purity_recovered(self):
+        cfg = {'artefact_fraction': 0.5, 'artefact_model_min_candidates': 50, 'purity': None}
+        noise = {'eps': 0.004, 'q': None}
+        for c_true in (0.0, 0.08):
+            m = dioscuri.estimate_artefact_model(cfg, self._sim_rows(c_true), noise)
+            self.assertAlmostEqual(m['SNV']['purity'], c_true, delta=0.025, msg=c_true)
+            self.assertAlmostEqual(m['SNV']['prior'], 0.6, delta=0.06)
+        # a fixed purity is used as given
+        m = dioscuri.estimate_artefact_model(dict(cfg, purity=0.05), self._sim_rows(0.0), noise)
+        self.assertEqual(m['SNV']['purity'], 0.05)
+        # purity explains REF on the mutated haplotype of true mutations: P_artefact drops for clean-looking 9 ALT + 1 REF
+        ll0 = dioscuri.candidate_logliks([(9, 1, 0, 0, 0.0)], noise, (0.5,), 0.0)
+        ll1 = dioscuri.candidate_logliks([(9, 1, 0, 0, 0.0)], noise, (0.5,), 0.08)
+        single = {'prior': 0.5, 'weights': [1.0], 'phis': (0.5,)}
+        self.assertLess(dioscuri.artefact_posterior(ll1, single)[0], dioscuri.artefact_posterior(ll0, single)[0])
+
+    def test_fdr_threshold(self):
+        self.assertIsNone(dioscuri.fdr_threshold([0.5, 0.6], 0.1))
+        self.assertEqual(dioscuri.fdr_threshold([0.01, 0.02, 0.05, 0.3, 0.9], 0.1), 0.3)    # mean of 4 = 0.095
+        self.assertEqual(dioscuri.fdr_threshold([0.0, 0.0, 0.0, 0.0], 0.1), 0.0)
 
     def test_ghet_qc_flags(self):
         cfg = {'epsilon_min_fragments': 4, 'ghet_qc_min_pairs': 3, 'ghet_qc_pair_discordance': 0.05,
@@ -224,19 +262,19 @@ class TestScoring(unittest.TestCase):
         edges = [('X', 'a', 10, 3), ('X', 'b', 12, 4), ('X', 'c', 10, 0),      # X: 2 of 3 pairs discordant
                  ('Y', 'd', 10, 3), ('Y', 'e', 10, 0), ('Y', 'f', 10, 1),      # Y: 1 of 3 (1 minor is not enough)
                  ('Z', 'g', 10, 5), ('Z', 'h', 3, 3)]                          # Z: one judged pair only
-        self.assertEqual(walker.flag_ghets(edges, cfg), {'X'})
+        self.assertEqual(dioscuri.flag_ghets(edges, cfg), {'X'})
 
     def test_legacy_no_underflow(self):
         # Walker 2.2.0 returned 0 here (all three likelihoods underflow to 0.0)
-        self.assertAlmostEqual(walker.ws_legacy(0, 7400), 18890.2, places=0)
-        self.assertAlmostEqual(walker.ws_legacy(0, 0), 10 * math.log10(3), places=6)
-        self.assertAlmostEqual(walker.ws_legacy(666, 74), 6.0, places=1)
+        self.assertAlmostEqual(dioscuri.ws_legacy(0, 7400), 18890.2, places=0)
+        self.assertAlmostEqual(dioscuri.ws_legacy(0, 0), 10 * math.log10(3), places=6)
+        self.assertAlmostEqual(dioscuri.ws_legacy(666, 74), 6.0, places=1)
 
     def test_fit_recovers_true_rate(self):
         cs = list(range(2, 13))
         pw = [1e7] * len(cs)
         m = [p * (5e-6 * 0.5 ** (c - 2) + 1e-6) for c, p in zip(cs, pw)]
-        T, K, p, _ = walker.fit_error_plus_true(cs, m, pw)
+        T, K, p, _ = dioscuri.fit_error_plus_true(cs, m, pw)
         self.assertAlmostEqual(T / 1e-6, 1.0, places=2)
         self.assertAlmostEqual(p, 0.5, places=2)
 
@@ -244,27 +282,27 @@ class TestScoring(unittest.TestCase):
         cs = list(range(2, 13))
         pw = [1e7] * len(cs)
         m = [p * (5e-6 * 0.5 ** (c - 2) + 1e-6) for c, p in zip(cs, pw)]
-        T, K, p, _ = walker.fit_error_plus_true(cs, m, pw, p_fixed=0.5)
+        T, K, p, _ = dioscuri.fit_error_plus_true(cs, m, pw, p_fixed=0.5)
         self.assertEqual(p, 0.5)
         self.assertAlmostEqual(T / 1e-6, 1.0, places=2)
 
     def test_rate_interval(self):
-        r, lo, hi = walker.rate_interval(10, 1e6)
+        r, lo, hi = dioscuri.rate_interval(10, 1e6)
         self.assertTrue(lo < r < hi)
         self.assertAlmostEqual(r, 10.5 / (1e6 + 1))
 
     def test_bins_cover_every_position_once(self):
-        bins = walker.make_bins(['1'], {'1': 12000}, 5000)
+        bins = dioscuri.make_bins(['1'], {'1': 12000}, 5000)
         self.assertEqual(bins[0], ('1', 1, 5000))
         self.assertEqual(bins[1], ('1', 5001, 10000))
-        self.assertEqual(bins[-1][2], walker.MAX_POS)
+        self.assertEqual(bins[-1][2], dioscuri.MAX_POS)
 
 
 @unittest.skipUnless(HAVE_TOOLS, 'samtools/bgzip/tabix not found')
 class TestFixtures(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.mkdtemp(prefix='walker_test_')
+        cls.tmp = tempfile.mkdtemp(prefix='dioscuri_test_')
         cls.fx = os.path.join(cls.tmp, 'fixtures')
         make_fixtures.main(cls.fx)
         with open(os.path.join(cls.fx, 'expected.json')) as f:
@@ -276,12 +314,12 @@ class TestFixtures(unittest.TestCase):
         if not os.environ.get('WALKER_KEEP_TEST'):
             shutil.rmtree(cls.tmp)
 
-    def run_walker(self, name, *extra, formats=('vcf', 'bed', 'txt'), threads=2):
+    def run_dioscuri(self, name, *extra, formats=('vcf', 'bed', 'txt'), threads=2):
         if name in self.runs:
             return self.runs[name]
         out = os.path.join(self.tmp, name)
         os.makedirs(out, exist_ok=True)
-        cmd = [sys.executable, WALKER, '-g', os.path.join(self.fx, 'germline.vcf.gz'),
+        cmd = [sys.executable, DIOSCURI, '-g', os.path.join(self.fx, 'germline.vcf.gz'),
                '-s', os.path.join(self.fx, 'somatic.vcf.gz'), '-b', os.path.join(self.fx, 'cell.bam'),
                '-o', os.path.join(out, 'CELL'), '-t', str(threads)] + TEST_OPTS + list(extra)
         for f in formats:
@@ -296,7 +334,7 @@ class TestFixtures(unittest.TestCase):
         return txt[self.exp[name]['pos']]
 
     def test_default_counts(self):
-        txt = read_txt(self.run_walker('default') + '.walker.txt')
+        txt = read_txt(self.run_dioscuri('default') + '.dioscuri.txt')
         for name, e in self.exp.items():
             if name in ('epsilon', 'profiles'):
                 continue
@@ -315,16 +353,16 @@ class TestFixtures(unittest.TestCase):
                 want = 'NA' if e['composite_c'] is None else str(e['composite_c'])
                 self.assertEqual(r['composite_c'], want, '%s composite_c' % name)
             if e.get('scored') is False:
-                self.assertEqual(r['WS'], 'NA', name)
+                self.assertEqual(r['DS'], 'NA', name)
 
     def test_symmetry_on_reads(self):
-        txt = read_txt(self.run_walker('default') + '.walker.txt')
-        self.assertAlmostEqual(float(self.row(txt, 'S1')['WS']), float(self.row(txt, 'S2')['WS']), places=6)
-        self.assertGreaterEqual(float(self.row(txt, 'S1')['WS']), 15)
-        self.assertLess(float(self.row(txt, 'S3')['WS']), 1)
+        txt = read_txt(self.run_dioscuri('default') + '.dioscuri.txt')
+        self.assertAlmostEqual(float(self.row(txt, 'S1')['DS']), float(self.row(txt, 'S2')['DS']), places=6)
+        self.assertGreaterEqual(float(self.row(txt, 'S1')['DS']), 15)
+        self.assertLess(float(self.row(txt, 'S3')['DS']), 1)
 
     def test_epsilon_estimate(self):
-        qc = read_qc(self.run_walker('default') + '.walker.qc.tsv')
+        qc = read_qc(self.run_dioscuri('default') + '.dioscuri.qc.tsv')
         e = self.exp['epsilon']
         # one discordant fragment in every 5th pair: no distinct noisy component, so the noise model falls back to one
         # epsilon (pairs after gHet QC; no gHet fails QC here) = the single pooled estimate
@@ -340,8 +378,8 @@ class TestFixtures(unittest.TestCase):
         self.assertAlmostEqual(float(qc['epsilon']), e['estimate'], places=5)
 
     def test_every_record_once(self):
-        prefix = self.run_walker('default')
-        _, positions = read_vcf(prefix + '.walker.vcf')
+        prefix = self.run_dioscuri('default')
+        _, positions = read_vcf(prefix + '.dioscuri.vcf')
         expected = sorted(int(line.split('\t')[1]) for line in subprocess.run(
             ['bgzip', '-dc', os.path.join(self.fx, 'somatic.vcf.gz')], capture_output=True, text=True,
             check=True).stdout.splitlines() if not line.startswith('#'))
@@ -350,48 +388,48 @@ class TestFixtures(unittest.TestCase):
         self.assertIn(49998, positions)
 
     def test_vcf_matches_txt(self):
-        prefix = self.run_walker('default')
-        vcf, _ = read_vcf(prefix + '.walker.vcf')
-        txt = read_txt(prefix + '.walker.txt')
+        prefix = self.run_dioscuri('default')
+        vcf, _ = read_vcf(prefix + '.dioscuri.vcf')
+        txt = read_txt(prefix + '.dioscuri.txt')
         for pos, r in txt.items():
-            ws = ws_of(vcf[pos])
-            if r['WS'] == 'NA':
+            ws = ds_of(vcf[pos])
+            if r['DS'] == 'NA':
                 self.assertIsNone(ws)
             else:
-                self.assertAlmostEqual(ws, float(r['WS']), delta=1e-3 * max(1, abs(ws)))
+                self.assertAlmostEqual(ws, float(r['DS']), delta=1e-3 * max(1, abs(ws)))
 
     def test_no_mate_linkage(self):
-        txt = read_txt(self.run_walker('nomate', '--no-mate-linkage') + '.walker.txt')
-        self.assertEqual(self.row(txt, 'S4')['WS'], 'NA')
+        txt = read_txt(self.run_dioscuri('nomate', '--no-mate-linkage') + '.dioscuri.txt')
+        self.assertEqual(self.row(txt, 'S4')['DS'], 'NA')
         self.assertEqual(int(self.row(txt, 'S1')['n_cis']), 12)
 
     def test_mapq0(self):
-        txt = read_txt(self.run_walker('mapq0', '--min-mapq', '0') + '.walker.txt')
+        txt = read_txt(self.run_dioscuri('mapq0', '--min-mapq', '0') + '.dioscuri.txt')
         r = self.row(txt, 'S12')
         self.assertEqual(int(r['n_trans']), self.exp['S12']['mapq0_n_trans'])
         self.assertEqual(int(r['n_cis']), self.exp['S12']['mapq0_n_cis'])
 
     def test_threads_identical(self):
-        a = self.run_walker('default')
-        b = self.run_walker('single', threads=1)
-        for ext in ('.walker.txt', '.walker.bed', '.walker.qc.tsv'):
+        a = self.run_dioscuri('default')
+        b = self.run_dioscuri('single', threads=1)
+        for ext in ('.dioscuri.txt', '.dioscuri.bed', '.dioscuri.qc.tsv'):
             with open(a + ext) as fa, open(b + ext) as fb:
                 self.assertEqual(fa.read(), fb.read(), ext)
         def body(path):
             with open(path) as f:
-                return [line for line in f if not line.startswith('##walkerCommand')]
-        self.assertEqual(body(a + '.walker.vcf'), body(b + '.walker.vcf'))
+                return [line for line in f if not line.startswith('##dioscuriCommand')]
+        self.assertEqual(body(a + '.dioscuri.vcf'), body(b + '.dioscuri.vcf'))
 
     def test_fixed_epsilon(self):
-        qc = read_qc(self.run_walker('fixed', '--epsilon', '0.001') + '.walker.qc.tsv')
+        qc = read_qc(self.run_dioscuri('fixed', '--epsilon', '0.001') + '.dioscuri.qc.tsv')
         self.assertEqual(float(qc['epsilon']), 0.001)
         self.assertTrue(qc['epsilon_status'].startswith('fixed'))
 
     def test_profiles(self):
-        prefix = self.run_walker('profiles', '--reference', os.path.join(self.fx, 'ref.fa'),
+        prefix = self.run_dioscuri('profiles', '--reference', os.path.join(self.fx, 'ref.fa'),
                                  '--profile-min-variants', '1', '--signatures', os.path.join(self.fx, 'signatures.tsv'),
                                  '--signatures-exclude', 'SBSblood')
-        qc = read_qc(prefix + '.walker.qc.tsv')
+        qc = read_qc(prefix + '.dioscuri.qc.tsv')
         e = self.exp['profiles']
         for cls in ('supported', 'contradicted', 'unscored', 'all candidates'):
             self.assertEqual(int(qc['profile_n_' + cls.replace(' ', '_')]), e[cls], cls)
@@ -405,7 +443,7 @@ class TestFixtures(unittest.TestCase):
         self.assertFalse(any('SBSblood' in k for k in qc))
         self.assertTrue(0 <= float(qc['signature_artefact_share_unscored_FLAT']) <= 1)
         # context of S1 from the reference, pyrimidine convention
-        txt = read_txt(prefix + '.walker.txt')
+        txt = read_txt(prefix + '.dioscuri.txt')
         with open(os.path.join(self.fx, 'ref.fa')) as f:
             seq = ''.join(line.strip() for line in f if not line.startswith('>'))
         for name in ('S1', 'S3', 'S10'):
@@ -417,13 +455,13 @@ class TestFixtures(unittest.TestCase):
                 tri, ref, alt = tri.translate(comp)[::-1], ref.translate(comp), alt.translate(comp)
             self.assertEqual(r['context'], '%s[%s>%s]%s' % (tri[0], ref, alt, tri[2]), name)
         self.assertEqual(self.row(txt, 'S13')['candidate'], 'no')
-        self.assertEqual(walker.sbs96_context.__name__, 'sbs96_context')
-        self.assertEqual(len(walker.SBS96), 96)
+        self.assertEqual(dioscuri.sbs96_context.__name__, 'sbs96_context')
+        self.assertEqual(len(dioscuri.SBS96), 96)
 
     def test_burden(self):
-        prefix = self.run_walker('burden', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
+        prefix = self.run_dioscuri('burden', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
                                  '--burden-min-c', '3', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
-        qc = read_qc(prefix + '.walker.qc.tsv')
+        qc = read_qc(prefix + '.dioscuri.qc.tsv')
         self.assertEqual(int(qc['burden_blocks']), 6)
         self.assertEqual(int(qc['burden_autosomal_bp']), 130_000)
         self.assertGreater(float(qc['burden_powered_fraction']), 0)
@@ -432,15 +470,15 @@ class TestFixtures(unittest.TestCase):
         self.assertGreater(float(qc['burden_snvs_pooled']), 0)
         self.assertEqual(qc['burden_snvs'], qc['burden_snvs_pooled'])     # headline = pooled rate
         self.assertIn('burden_free_p_warning', qc)
-        with open(prefix + '.walker.burden.txt') as f:
+        with open(prefix + '.dioscuri.burden.txt') as f:
             rows = [line.split('\t') for line in f.read().splitlines()[1:]]
         self.assertEqual(sum(int(r[2]) for r in rows), 8)
         self.assertGreater(sum(int(r[3]) for r in rows), 0)
         # identical with one thread (deterministic block sampling)
-        single = self.run_walker('burden1', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
+        single = self.run_dioscuri('burden1', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
                                  '--burden-min-c', '3', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'),
                                  threads=1)
-        with open(prefix + '.walker.burden.txt') as a, open(single + '.walker.burden.txt') as b:
+        with open(prefix + '.dioscuri.burden.txt') as a, open(single + '.dioscuri.burden.txt') as b:
             self.assertEqual(a.read(), b.read())
 
     def test_power_map_exact(self):
@@ -449,9 +487,9 @@ class TestFixtures(unittest.TestCase):
                'germline': os.path.join(self.fx, 'germline.vcf.gz'), 'somatic': os.path.join(self.fx, 'somatic.vcf.gz'),
                'phased_vcfs': [], 'reference': None, 'max_insert': 1000, 'min_bq': 20, 'min_mapq': 20,
                'include_improper_pairs': False, 'burden_max_c': 30}
-        walker.worker_init(cfg)
+        dioscuri.worker_init(cfg)
         start0, end0 = 2400, 2700
-        hist = walker.burden_block(('1', start0, end0))['CELL']
+        hist = dioscuri.burden_block(('1', start0, end0))['CELL']
         want = {}
         for hap in (0, 1):
             starts = [2445 + i for i in range(12) if i % 2 == hap]
@@ -462,73 +500,73 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(dict(hist), want)
 
     def test_known_variants(self):
-        prefix = self.run_walker('known', '--reference', os.path.join(self.fx, 'ref.fa'), '--profile-min-variants', '1',
+        prefix = self.run_dioscuri('known', '--reference', os.path.join(self.fx, 'ref.fa'), '--profile-min-variants', '1',
                                  '--known-info', 'GNOMAD_COMMON')
-        qc = read_qc(prefix + '.walker.qc.tsv')
+        qc = read_qc(prefix + '.dioscuri.qc.tsv')
         self.assertEqual(int(qc['known_population_variants']), 1)
         # S10 (known) is no longer a candidate: one unscored SNV fewer in the profiles
         self.assertEqual(int(qc['profile_n_unscored']), self.exp['profiles']['unscored'] - 1)
-        self.assertEqual(self.row(read_txt(prefix + '.walker.txt'), 'S10')['candidate'], 'no')
+        self.assertEqual(self.row(read_txt(prefix + '.dioscuri.txt'), 'S10')['candidate'], 'no')
         # without --known-info nothing changes
-        qc0 = read_qc(self.run_walker('profiles', '--reference', os.path.join(self.fx, 'ref.fa'),
+        qc0 = read_qc(self.run_dioscuri('profiles', '--reference', os.path.join(self.fx, 'ref.fa'),
                                       '--profile-min-variants', '1', '--signatures',
                                       os.path.join(self.fx, 'signatures.tsv'), '--signatures-exclude',
-                                      'SBSblood') + '.walker.qc.tsv')
+                                      'SBSblood') + '.dioscuri.qc.tsv')
         self.assertEqual(int(qc0['known_population_variants']), 0)
 
     def test_phased_vcf(self):
-        prefix = self.run_walker('phased', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
-        qc = read_qc(prefix + '.walker.qc.tsv')
+        prefix = self.run_dioscuri('phased', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
+        qc = read_qc(prefix + '.dioscuri.qc.tsv')
         e = self.exp['epsilon']
         self.assertEqual(int(qc['ghet_phase_pairs_compared']), e['phase_pairs_compared'])
         self.assertAlmostEqual(float(qc['ghet_phase_agreement']), e['phase_agreement'], places=5)
-        # the phased VCF changes WS only where it joins read-backed blocks (S15)
-        a = read_txt(prefix + '.walker.txt')
-        b = read_txt(self.run_walker('default') + '.walker.txt')
+        # the phased VCF changes DS only where it joins read-backed blocks (S15)
+        a = read_txt(prefix + '.dioscuri.txt')
+        b = read_txt(self.run_dioscuri('default') + '.dioscuri.txt')
         for pos in a:
             if pos != self.exp['S15']['pos']:
-                self.assertEqual(a[pos]['WS'], b[pos]['WS'], pos)
+                self.assertEqual(a[pos]['DS'], b[pos]['DS'], pos)
 
     def eps(self, name):
-        return float(read_qc(self.run_walker(name) + '.walker.qc.tsv')['epsilon'])
+        return float(read_qc(self.run_dioscuri(name) + '.dioscuri.qc.tsv')['epsilon'])
 
     def test_pooling_read_backed(self):
-        txt = read_txt(self.run_walker('default') + '.walker.txt')
+        txt = read_txt(self.run_dioscuri('default') + '.dioscuri.txt')
         e = self.eps('default')
         r = self.row(txt, 'S14')
         self.assertEqual(int(r['haplotype_blocks']), 1)
         self.assertEqual(int(r['read_backed_blocks']), 1)
-        self.assertAlmostEqual(float(r['WS']), walker.ws_haplotype(6, 0, 0, 6, e), places=3)
-        self.assertAlmostEqual(float(r['WS_ghet_mean']), walker.ws_haplotype(3, 0, 0, 3, e), places=3)
-        self.assertGreater(float(r['WS']), float(r['WS_ghet_mean']))
+        self.assertAlmostEqual(float(r['DS']), dioscuri.ds_haplotype(6, 0, 0, 6, e), places=3)
+        self.assertAlmostEqual(float(r['DS_ghet_mean']), dioscuri.ds_haplotype(3, 0, 0, 3, e), places=3)
+        self.assertGreater(float(r['DS']), float(r['DS_ghet_mean']))
         r = self.row(txt, 'S15')
         self.assertEqual(int(r['haplotype_blocks']), 2)
-        self.assertAlmostEqual(float(r['WS']), walker.ws_haplotype(2, 0, 0, 2, e), places=3)
+        self.assertAlmostEqual(float(r['DS']), dioscuri.ds_haplotype(2, 0, 0, 2, e), places=3)
 
     def test_pooling_joined_by_phase(self):
-        prefix = self.run_walker('phased', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
-        r = self.row(read_txt(prefix + '.walker.txt'), 'S15')
+        prefix = self.run_dioscuri('phased', '--phased-vcf', os.path.join(self.fx, 'phased.vcf.gz'))
+        r = self.row(read_txt(prefix + '.dioscuri.txt'), 'S15')
         e = self.eps('phased')
         self.assertEqual(int(r['haplotype_blocks']), 1)
         self.assertEqual(int(r['blocks_joined_by_phase']), 2)
-        self.assertAlmostEqual(float(r['WS']), walker.ws_haplotype(4, 0, 0, 4, e), places=3)
+        self.assertAlmostEqual(float(r['DS']), dioscuri.ds_haplotype(4, 0, 0, 4, e), places=3)
 
     def test_no_pooling(self):
-        txt = read_txt(self.run_walker('nopool', '--no-ghet-pooling') + '.walker.txt')
+        txt = read_txt(self.run_dioscuri('nopool', '--no-ghet-pooling') + '.dioscuri.txt')
         r = self.row(txt, 'S14')
-        self.assertEqual(r['WS'], r['WS_ghet_mean'])
+        self.assertEqual(r['DS'], r['DS_ghet_mean'])
 
     def test_ghet_sample_normal(self):
-        txt = read_txt(self.run_walker('normal', '--ghet-sample', 'NORMAL') + '.walker.txt')
+        txt = read_txt(self.run_dioscuri('normal', '--ghet-sample', 'NORMAL') + '.dioscuri.txt')
         r = self.row(txt, 'S16')
         self.assertEqual(int(r['n_cis']), self.exp['S16']['normal_n_cis'])
-        self.assertNotEqual(r['WS'], 'NA')
+        self.assertNotEqual(r['DS'], 'NA')
 
     def test_artefact_model_outputs(self):
-        prefix = self.run_walker('artefact', '--artefact-model-min-candidates', '3')
-        txt = read_txt(prefix + '.walker.txt')
-        vcf, _ = read_vcf(prefix + '.walker.vcf')
-        qc = read_qc(prefix + '.walker.qc.tsv')
+        prefix = self.run_dioscuri('artefact', '--artefact-model-min-candidates', '3')
+        txt = read_txt(prefix + '.dioscuri.txt')
+        vcf, _ = read_vcf(prefix + '.dioscuri.vcf')
+        qc = read_qc(prefix + '.dioscuri.qc.tsv')
         self.assertEqual(qc['artefact_model_SNV_status'], 'fitted')
         prior = float(qc['artefact_model_SNV_prior'])
         self.assertTrue(0 < prior < 1)
@@ -540,8 +578,8 @@ class TestFixtures(unittest.TestCase):
             n += 1
             p = float(r['P_artefact'])
             self.assertTrue(0 <= p <= 1)
-            self.assertAlmostEqual(float(vcf[pos]['WSP']), p, delta=1e-4)
-            # block counts reproduce the pooled counts and the WS (single block)
+            self.assertAlmostEqual(float(vcf[pos]['DSP']), p, delta=1e-4)
+            # block counts reproduce the pooled counts and the DS (single block)
             blocks = [tuple(float(x) for x in b.split(',')) for b in r['block_counts'].split(';')]
             if len(blocks) == 1:
                 a0, r0, a1, r1, w = blocks[0]
@@ -551,24 +589,54 @@ class TestFixtures(unittest.TestCase):
         # clean evidence = low P_artefact; half the mutated haplotype REF = high P_artefact
         self.assertLess(float(self.row(txt, 'S1')['P_artefact']), float(self.row(txt, 'S3')['P_artefact']))
         # default minimum (50 candidates) not reached in the fixture: no fit, NA everywhere
-        qc0 = read_qc(self.run_walker('default') + '.walker.qc.tsv')
+        qc0 = read_qc(self.run_dioscuri('default') + '.dioscuri.qc.tsv')
         self.assertTrue(qc0['artefact_model_SNV_status'].startswith('too few candidates'))
-        self.assertTrue(all(r['P_artefact'] == 'NA' for r in read_txt(self.run_walker('default') + '.walker.txt')
+        self.assertTrue(all(r['P_artefact'] == 'NA' for r in read_txt(self.run_dioscuri('default') + '.dioscuri.txt')
                             .values()))
+
+    def test_classes_and_cnv_table(self):
+        exp = self.exp
+        cnv = os.path.join(self.tmp, 'cnv.tsv')
+        with open(cnv, 'w') as f:
+            f.write('sample\tchrom\tstart\tend\tcopy_number\tloh\n')
+            f.write('CELL\t%s\t%d\t%d\t3\tno\n' % (self.contig(), exp['S1']['pos'] - 10, exp['S1']['pos'] + 10))
+            f.write('OTHER\t%s\t1\t100000000\t1\tyes\n' % self.contig())
+        prefix = self.run_dioscuri('classes', '--artefact-model-min-candidates', '3', '--cnv-table', cnv)
+        txt = read_txt(prefix + '.dioscuri.txt')
+        vcf, _ = read_vcf(prefix + '.dioscuri.vcf')
+        qc = read_qc(prefix + '.dioscuri.qc.tsv')
+        for pos, r in txt.items():
+            if r['DS'] == 'NA':
+                self.assertEqual(r['class'], 'NA')
+                continue
+            self.assertIn(r['class'], ('supported', 'intermediate', 'contradicted'))
+            self.assertEqual(r['class'] == 'contradicted', float(r['DS']) < 1, pos)
+            self.assertEqual(vcf[pos].get('DSC'), r['class'])
+        s1 = self.row(txt, 'S1')
+        self.assertEqual(s1['cnv'], 'CN3')
+        self.assertEqual(vcf[exp['S1']['pos']].get('DSR'), 'CN3')
+        self.assertTrue(all(r['cnv'] == '.' for p, r in txt.items() if p != exp['S1']['pos']))
+        self.assertEqual(int(qc['candidates_in_cnv_regions']), 1 if s1['candidate'] == 'yes' else 0)
+        self.assertEqual(int(qc['cnv_regions']), 1)
+        self.assertTrue(0 <= float(qc['purity_admixture']) <= 0.2)
+
+    def contig(self):
+        with open(os.path.join(self.fx, 'ref.fa')) as f:
+            return f.readline()[1:].split()[0]
 
     @unittest.skipUnless(HAVE_MPL, 'matplotlib not installed')
     def test_pdf(self):
-        prefix = self.run_walker('pdf', '--reference', os.path.join(self.fx, 'ref.fa'), '--profile-min-variants', '1',
+        prefix = self.run_dioscuri('pdf', '--reference', os.path.join(self.fx, 'ref.fa'), '--profile-min-variants', '1',
                                  '--signatures', os.path.join(self.fx, 'signatures.tsv'), '--signatures-exclude',
                                  'SBSblood', '--burden', '--burden-blocks', '6', '--burden-block-size', '20000',
                                  '--artefact-model-min-candidates', '3', '--signature-check', 'CT_ONLY,SBSblood,FLAT',
                                  formats=('vcf', 'pdf'))
-        self.assertGreater(os.path.getsize(prefix + '.walker.qc.pdf'), 10_000)
+        self.assertGreater(os.path.getsize(prefix + '.dioscuri.qc.pdf'), 10_000)
 
     @unittest.skipUnless(HAVE_PYVCF, "Walker 2.2.0 needs the PyVCF API ('vcf' module, e.g. PyVCF3)")
     def test_legacy_matches_2_2_0(self):
-        """With all switches set to 2.x behaviour, 3.0.0 reproduces 2.2.0 where 2.2.0 had no bug."""
-        prefix3 = self.run_walker('legacy', '--legacy-scoring', '--no-mate-linkage', '--min-mapq', '0', '--min-bq',
+        """With all switches set to 2.x behaviour, Dioscuri reproduces Walker 2.2.0 where 2.2.0 had no bug."""
+        prefix3 = self.run_dioscuri('legacy', '--legacy-scoring', '--no-mate-linkage', '--min-mapq', '0', '--min-bq',
                                   '0', '--include-improper-pairs', '--bin-size', '10000000')
         old = os.path.join(self.tmp, 'v2_2_0')
         os.makedirs(old, exist_ok=True)
@@ -599,11 +667,11 @@ class TestFixtures(unittest.TestCase):
                             '-o', 'CELL', '-t', '2', '-f', 'vcf'], cwd=old, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         v2, _ = read_vcf(os.path.join(old, 'CELL.walker.vcf'))
-        v3, _ = read_vcf(prefix3 + '.walker.vcf')
+        v3, _ = read_vcf(prefix3 + '.dioscuri.vcf')
         # S5 (overlapping mates), S6 (supplementary), S7/S8 (indel branches) differ by design
         for name in ('S1', 'S2', 'S3', 'S4', 'S10', 'S12'):
             pos = self.exp[name]['pos']
-            a, b = ws_of(v2[pos]), ws_of(v3[pos])
+            a, b = ds_of(v2[pos], 'WS'), ds_of(v3[pos])
             if a is None or b is None:
                 self.assertEqual(a, b, name)
             else:

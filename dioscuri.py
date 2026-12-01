@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
 """
-Walker: linked-read evidence for somatic variants in single-cell (PTA) WGS.
+Dioscuri: telling true somatic mutations from PTA artefacts in single cells with linked reads.
+DIscovery Of Somatic Changes Using Read-linked Inference. Successor of Walker (ToolsVanBox/Walker, v2.2.0).
 
-For every somatic candidate that is heterozygous in a cell, Walker collects the read pairs (fragments) that cover the
-candidate and a nearby germline heterozygous SNV (gHet) that is heterozygous in the cell. A true somatic mutation lies
-on one haplotype, so its ALT allele occurs with one gHet allele only and its REF allele with the other ("concordant").
-Amplification artefacts that arise after the first copies appear with both gHet alleles ("discordant"), as in LiRA
-(Bohrson et al., Nat Genet 2019).
+For every somatic candidate that is heterozygous in a cell, Dioscuri collects the read pairs (fragments) that cover the
+candidate and nearby germline heterozygous SNVs (gHets, het in the normal), phases the gHets into haplotype blocks
+(read-backed, joined with a phased VCF) and counts ALT and REF fragments per haplotype. A true mutation shows ALT on
+every copy of one haplotype; a PTA artefact on a fraction phi of its copies (as in LiRA, Bohrson et al., Nat Genet 2019;
+only the mutated haplotype carries evidence).
 
-Per gHet the fragments are counted as cis (gHet REF + somatic REF, or gHet ALT + somatic ALT), trans (the other two
-combinations) or other (third allele, conflicting mates). Three models are compared with equal priors:
-    M_cis   : trans fragments occur at the background rate epsilon
-    M_trans : cis fragments occur at the background rate epsilon
-    M_fp    : cis and trans equally likely (somatic allele independent of the haplotype)
-The per-gHet score is the phred-scaled posterior probability that the candidate is NOT explained by M_fp; the Walker
-score (WS) of the candidate is the mean over the informative gHets.
+Per cell, Dioscuri estimates
+  - the background discordance from gHet pairs: clean loci at epsilon, noisy loci (PTA chimeras, disturbed
+    amplification) at q, with a share of noisy loci that rises with depth and distance; gHets out of step with their
+    neighbours are excluded (gHet QC);
+  - the artefact model: the share of artefacts among the candidates, the distribution of phi (0.1-0.8) and the cell's
+    purity (DNA from another cell without the mutations shows REF on the mutated haplotype);
+and reports per candidate the Dioscuri score DS (phi = 0.5, equal priors; phred scale), the posterior probability of
+an artefact P_artefact, and a class: supported (largest set with expected FDR <= --max-fdr), contradicted (DS < 1) or
+intermediate. Optional: a copy-number / LOH table per cell, a QC report, signature checks and a LiRA-style burden.
 
-epsilon is estimated per cell from pairs of gHets linked by the same fragments: in a diploid region only two of the
-four allele combinations should occur, so the minor combination rate is the empirical background discordance of the
-cell (amplification and sequencing errors at either site, chimeric fragments, mismapping).
-
-See README.md for the options, outputs and the differences to Walker 2.x (CHANGELOG.md).
+See README.md for the options and outputs, docs/CHANGES.md for the changes since Walker 2.2.0.
 """
 
 import argparse
@@ -37,7 +36,7 @@ from array import array
 
 import pysam
 
-__version__ = '3.0.0'
+__version__ = '1.0.0'
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Constants
@@ -68,8 +67,8 @@ STATE = None
 # ---------------------------------------------------------------------------------------------------------------------
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
-        prog='walker.py',
-        description='Walker %s: linked-read (read and mate-pair) phasing of somatic variants with germline '
+        prog='dioscuri.py',
+        description='Dioscuri %s: linked-read (read and mate-pair) phasing of somatic variants with germline '
                     'heterozygous SNVs; scores how well each variant is explained by a mutation on one haplotype.'
                     % __version__)
     io = p.add_argument_group('input / output')
@@ -79,8 +78,8 @@ def parse_args(argv=None):
                     help='BAM file(s); the read-group SM tag links a BAM to a VCF sample (repeatable)')
     io.add_argument('-o', '--output', required=True, help='Output prefix')
     io.add_argument('-f', '--format', action='append', nargs='*', choices=['vcf', 'bed', 'txt', 'pdf'],
-                    help='Output formats (repeatable; default vcf). <prefix>.walker.qc.tsv is always written; '
-                         'pdf = <prefix>.walker.qc.pdf')
+                    help='Output formats (repeatable; default vcf). <prefix>.dioscuri.qc.tsv is always written; '
+                         'pdf = <prefix>.dioscuri.qc.pdf')
     io.add_argument('-t', '--threads', type=int, default=8, help='Worker processes (default 8)')
     io.add_argument('--sample', action='append', default=None,
                     help='Score only this sample (repeatable). Default: every VCF sample with a BAM')
@@ -93,7 +92,7 @@ def parse_args(argv=None):
                     help='Reference FASTA (indexed) for the 96-channel SNV profiles in the QC report (optional)')
     io.add_argument('--signatures', default=None,
                     help='TSV of reference 96-channel signatures (first column "channel" as A[C>A]A, one column per '
-                         'signature), e.g. proposed PTA artefact signatures, compared with the Walker classes in the QC '
+                         'signature), e.g. proposed PTA artefact signatures, compared with the Dioscuri classes in the QC '
                          'report (needs --reference)')
     io.add_argument('--signatures-exclude', action='append', default=None,
                     help='Signature column to ignore (repeatable), e.g. SBSblood')
@@ -157,13 +156,29 @@ def parse_args(argv=None):
 
     am = p.add_argument_group('learned artefact model (per cell, after scoring)')
     am.add_argument('--no-artefact-model', action='store_true',
-                    help='Do not fit the learned artefact model (no P_artefact / WS_learned)')
+                    help='Do not fit the learned artefact model (no P_artefact / DS_learned)')
     am.add_argument('--artefact-model-min-candidates', type=int, default=50,
                     help='Minimum scored candidates of a type to fit the model (default 50; indels with fewer use '
                          'the SNV fit)')
-    am.add_argument('--posterior-supported', type=float, default=0.1,
-                    help='P_artefact at or below this = "supported (posterior)" in the QC report (default 0.1, '
-                         'provisional)')
+    am.add_argument('--max-fdr', type=float, default=0.1,
+                    help='Class "supported" = the largest set of candidates (ranked by P_artefact) whose expected '
+                         'false discovery rate (mean P_artefact) is at most this, per cell and variant type '
+                         '(default 0.1)')
+    am.add_argument('--max-call-p', type=float, default=0.5,
+                    help='... and no supported call with P_artefact above this (default 0.5)')
+    am.add_argument('--purity', default='auto',
+                    help="Admixture (share of the cell's DNA from a cell without the mutations, e.g. ambient DNA or a "
+                         "partial doublet): 'auto' (estimated per cell, 0-0.2; default) or a fixed number (0 = off)")
+    am.add_argument('--cnv-table', default=None,
+                    help='Copy-number / LOH regions per cell: TSV with header and columns sample, chrom, start, end '
+                         '(1-based, inclusive) and optionally copy_number (2 = normal) and loh (yes/no). Candidates in '
+                         'altered regions are left out of the artefact-model fit and flagged (txt column cnv, VCF '
+                         'FORMAT DSR): after a gain or LOH a true mutation can sit on part of its haplotype\'s copies '
+                         'and look like an artefact')
+    am.add_argument('--signature-floor', type=float, default=None,
+                    help='Artefact share that the signature fit assigns to true mutations (measured on a truth set, '
+                         'e.g. 0.17 for PTA_f_proposed in the PQD6 blasts); drawn next to the band shares of '
+                         '--signature-check')
     am.add_argument('--signature-check', default=None, metavar='ARTEFACT,TRUE1[,TRUE2...]',
                     help='Column names in --signatures, the artefact signature first, then the signatures expected '
                          'for true mutations (e.g. PTA_f_proposed,SBS1,SBSblood,SBS18; used even if excluded with '
@@ -172,10 +187,10 @@ def parse_args(argv=None):
                          'signatures that resemble the artefact signature (cosine > 0.8, e.g. SBS30 vs PTA: flagged)')
 
     qc = p.add_argument_group('QC report')
-    qc.add_argument('--qc-ws-low', type=float, default=1.0,
-                    help='WS below this = "contradicted" in the QC report (default 1)')
-    qc.add_argument('--qc-ws-high', type=float, default=10.0,
-                    help='WS at or above this = "supported" in the QC report (default 10, about 3-4 ALT fragments on '
+    qc.add_argument('--qc-ds-low', type=float, default=1.0,
+                    help='DS below this = "contradicted" in the QC report (default 1)')
+    qc.add_argument('--qc-ds-high', type=float, default=10.0,
+                    help='DS at or above this = "supported" in the QC report (default 10, about 3-4 ALT fragments on '
                          'the mutated haplotype without REF there)')
     qc.add_argument('--profile-min-fragments', type=int, default=3,
                     help='Minimum informative fragments for a "contradicted" variant in the profiles (default 3)')
@@ -205,8 +220,15 @@ def parse_args(argv=None):
             p.error('--epsilon must be between 0 and 0.5')
     if not 0 < args.artefact_fraction < 1:
         p.error('--artefact-fraction must be between 0 and 1')
-    if not 0 < args.posterior_supported < 1:
-        p.error('--posterior-supported must be between 0 and 1')
+    if not 0 < args.max_fdr < 1 or not 0 < args.max_call_p <= 1:
+        p.error('--max-fdr must be between 0 and 1, --max-call-p in (0, 1]')
+    if args.purity != 'auto':
+        try:
+            args.purity = float(args.purity)
+        except ValueError:
+            p.error("--purity must be 'auto' or a number")
+        if not 0 <= args.purity < 0.5:
+            p.error('--purity must be in [0, 0.5)')
     if args.artefact_model_min_candidates < 1:
         p.error('--artefact-model-min-candidates must be positive')
     if args.signature_check and (args.signature_check.count(',') < 1 or not args.signatures):
@@ -245,9 +267,9 @@ def _discordance_loglik(conc, disc, eps, w=0.0, q=None):
     return log10_sum_exp((math.log10(1.0 - w) + clean, math.log10(w) + noisy))
 
 
-def ws_haplotype(a0, r0, a1, r1, eps, phi=0.5, w=0.0, q=None):
+def ds_haplotype(a0, r0, a1, r1, eps, phi=0.5, w=0.0, q=None):
     """
-    Walker 3 score of one haplotype block (or one gHet, its two alleles = the two haplotypes) from the fragments per
+    Dioscuri score of one haplotype block (or one gHet, its two alleles = the two haplotypes) from the fragments per
     haplotype: a = somatic ALT, r = somatic REF. For each orientation (haplotype h mutated, the other not) two models
     with equal priors:
         true h     : ALT on h at 1 - eps, REF on h at eps
@@ -260,9 +282,9 @@ def ws_haplotype(a0, r0, a1, r1, eps, phi=0.5, w=0.0, q=None):
     the other haplotype (so that it still cancels).
     Only orientations whose mutated haplotype carries at least one ALT fragment are scored: the candidate was called
     from ALT reads, so "mutation on the haplotype without ALT, every ALT fragment an error" is not an explanation
-    (scoring it lifted weak evidence towards WS 3 and made WS non-monotonic in the ALT count). With ALT fragments on
-    both haplotypes both orientations are scored. No ALT fragment at all: WS 0.
-    WS = -10 log10 P(artefact | data).
+    (scoring it lifted weak evidence towards DS 3 and made DS non-monotonic in the ALT count). With ALT fragments on
+    both haplotypes both orientations are scored. No ALT fragment at all: DS 0.
+    DS = -10 log10 P(artefact | data).
     """
     l_phi, l_nphi = math.log10(phi), math.log10(1.0 - phi)
     lt, lf = [], []
@@ -935,21 +957,29 @@ def noise_calibration(rows, cfg, noise, by='depth', min_pairs=50):
 # ---------------------------------------------------------------------------------------------------------------------
 # Learned PTA artefact model (per cell, fitted on the scored candidates after pass 2)
 # ---------------------------------------------------------------------------------------------------------------------
-ARTEFACT_PHI_GRID = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
+ARTEFACT_PHI_GRID = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8)   # above 0.8 an artefact looks like a true mutation
 ARTEFACT_PSEUDO = 0.5         # pseudo-count per phi grid point (keeps empty grid points slightly above 0)
+PURITY_GRID = tuple(i / 100 for i in range(0, 21))             # admixture c searched per cell: 0 - 20%
+ADMIXTURE_WARN = 0.03         # QC warning from this admixture on
 
 
-def candidate_logliks(blocks, noise, phis):
+def candidate_logliks(blocks, noise, phis, purity=0.0):
     """
     log10 likelihoods of one candidate's linked fragments under the true-mutation model and under an artefact on a
     fraction phi of the mutated haplotype's copies, for each phi: (lt, [la_phi]) or None without an informative block.
     blocks: [(h0a, h0r, h1a, h1r, w)] per haplotype block (fragments per haplotype, w = noisy-locus share).
-    Per block exactly as ws_haplotype (orientations with >= 1 ALT fragment on the mutated haplotype, the other
+    Per block exactly as ds_haplotype (orientations with >= 1 ALT fragment on the mutated haplotype, the other
     haplotype under the noise model in both); blocks are independent pieces of evidence for the same candidate, so
     their likelihoods multiply (the candidate is either true or an artefact with one phi in all blocks).
+    purity (admixture) c: a share c of the cell's DNA comes from a cell without the mutation (ambient DNA, a partial
+    doublet), so a fragment of the mutated haplotype shows REF with probability c + (1 - c) e (true mutation; e = the
+    noise rate) and ALT with probability phi (1 - c) (artefact).
     """
     eps, q = noise['eps'], noise.get('q')
-    lphi = [(math.log10(p), math.log10(1.0 - p)) for p in phis]
+    c = purity
+    e_t = c + (1.0 - c) * eps
+    q_t = c + (1.0 - c) * q if q is not None else None
+    lphi = [(math.log10(p * (1.0 - c)), math.log10(1.0 - p * (1.0 - c))) for p in phis]
     lt_tot, la_tot, n = 0.0, [0.0] * len(phis), 0
     for a0, r0, a1, r1, w in blocks:
         lt, la = [], [[] for _ in phis]
@@ -957,7 +987,7 @@ def candidate_logliks(blocks, noise, phis):
             if am <= 0:
                 continue
             other = _discordance_loglik(ro, ao, eps, w, q)
-            lt.append(_discordance_loglik(am, rm, eps, w, q) + other)
+            lt.append(_discordance_loglik(am, rm, e_t, w, q_t) + other)
             for k, (lp, lnp) in enumerate(lphi):
                 la[k].append(am * lp + rm * lnp + other)
         if not lt:
@@ -1009,8 +1039,8 @@ def fit_artefact_model(logliks, phis, pseudo=ARTEFACT_PSEUDO, max_iter=2000, tol
 
 
 def artefact_posterior(ll, model):
-    """(P(artefact | data) with the learned prior, WS_learned = -10 log10 P(artefact | data) with equal priors) for
-    one candidate's (lt, [la_k]); WS_learned is WS with the learned phi distribution in place of phi = 0.5."""
+    """(P(artefact | data) with the learned prior, DS_learned = -10 log10 P(artefact | data) with equal priors) for
+    one candidate's (lt, [la_k]); DS_learned is DS with the learned phi distribution in place of phi = 0.5."""
     lt, la = ll
     m = max([lt] + la)
     t = 10.0 ** (lt - m)
@@ -1022,29 +1052,42 @@ def artefact_posterior(ll, model):
 
 def estimate_artefact_model(cfg, rows, noise):
     """
-    Fit the artefact model per variant type on the cell's scored candidates (candidate = yes, >= 1 informative
-    block). Indels with fewer than --artefact-model-min-candidates use the SNV fit. Returns {kind: model} with
-    'status', 'n_fit', 'prior', 'weights', 'phis', 'mean_phi', 'loglik', 'loglik_phi05' (same EM with phi fixed at
-    --artefact-fraction: does the learned phi distribution fit better?), 'source'.
+    Fit the artefact model on the cell's scored candidates (candidate = yes, >= 1 informative block, outside the
+    copy-number / LOH regions of --cnv-table). The cell's purity (admixture c, a property of the cell) is chosen on the
+    SNVs by maximum likelihood over PURITY_GRID (or fixed with --purity) and used for the indels as well. Indels with
+    fewer than --artefact-model-min-candidates use the SNV fit. Returns {kind: model} with 'status', 'n_fit',
+    'prior', 'weights', 'phis', 'purity', 'purity_loglik_gain' (vs c = 0), 'mean_phi', 'loglik', 'loglik_phi05'
+    (phi fixed at --artefact-fraction, same purity), 'source'.
     """
     phis = cfg.get('artefact_phis') or ARTEFACT_PHI_GRID
     phi0 = cfg['artefact_fraction']
+    fixed_c = cfg.get('purity')
     by_kind = collections.defaultdict(list)
     for _, _, r in rows:
-        if r.get('candidate') and r.get('block_counts'):
-            ll = candidate_logliks(r['block_counts'], noise, phis)
-            if ll is not None:
-                by_kind[r['kind']].append((ll, candidate_logliks(r['block_counts'], noise, [phi0])))
+        if r.get('candidate') and r.get('block_counts') and not r.get('cnv'):
+            by_kind[r['kind']].append(r['block_counts'])
+
+    def fit_at(blocks_list, c, grid):
+        lls = [x for x in (candidate_logliks(b, noise, grid, c) for b in blocks_list) if x is not None]
+        return fit_artefact_model(lls, grid) if lls else None
+
     out = {}
+    purity, gain = (fixed_c if fixed_c is not None else 0.0), 0.0
+    snv = by_kind.get('SNV', [])
+    if len(snv) >= cfg['artefact_model_min_candidates'] and fixed_c is None:
+        fits = [(c, fit_at(snv, c, phis)) for c in PURITY_GRID]
+        purity, best = max(fits, key=lambda x: x[1]['loglik'])
+        gain = best['loglik'] - fits[0][1]['loglik']
     for kind in ('SNV', 'indel'):
         data = by_kind.get(kind, [])
         if len(data) < cfg['artefact_model_min_candidates']:
             out[kind] = {'status': 'too few candidates (%d < %d)' % (len(data), cfg['artefact_model_min_candidates']),
-                         'n_fit': len(data), 'phis': phis}
+                         'n_fit': len(data), 'phis': phis, 'purity': purity}
             continue
-        fit = fit_artefact_model([d[0] for d in data], phis)
-        fixed = fit_artefact_model([d[1] for d in data], [phi0])
-        out[kind] = dict(fit, status='fitted', n_fit=len(data), phis=phis, source=kind,
+        fit = fit_at(data, purity, phis)
+        fixed = fit_at(data, purity, [phi0])
+        out[kind] = dict(fit, status='fitted', n_fit=len(data), phis=phis, source=kind, purity=purity,
+                         purity_loglik_gain=gain if kind == 'SNV' else float('nan'),
                          mean_phi=sum(w * p for w, p in zip(fit['weights'], phis)),
                          loglik_phi05=fixed['loglik'], prior_phi05=fixed['prior'])
     if out['indel']['status'] != 'fitted' and out['SNV']['status'] == 'fitted':
@@ -1053,16 +1096,73 @@ def estimate_artefact_model(cfg, rows, noise):
     return out
 
 
-def apply_artefact_model(rows, noise, models):
-    """Adds P_artefact and WS_learned to every row with an informative block (None otherwise or without a fit)."""
+def fdr_threshold(posteriors, max_fdr):
+    """Largest P_artefact t such that the candidates with P_artefact <= t have a mean P_artefact (the expected false
+    discovery rate) <= max_fdr; None if not even the best candidate qualifies."""
+    tot, best = 0.0, None
+    for i, p in enumerate(sorted(posteriors), 1):
+        tot += p
+        if tot / i <= max_fdr:
+            best = p
+    return best
+
+
+def apply_artefact_model(rows, noise, models, cfg=None):
+    """
+    Adds P_artefact and DS_learned to every row with an informative block (None otherwise or without a fit); with a
+    purity c > 0, DS (phi = --artefact-fraction, equal priors, mean over blocks) is recomputed with c. Then the classes
+    (apply_classes).
+    """
+    phi0 = (cfg or {}).get('artefact_fraction', 0.5)
+    single = {'prior': 0.5, 'weights': [1.0], 'phis': (phi0,)}
     for _, _, r in rows:
-        r['P_artefact'] = r['WS_learned'] = None
+        r['P_artefact'] = r['DS_learned'] = None
         model = models.get(r['kind']) if models else None
         if not model or 'prior' not in model or not r.get('block_counts'):
             continue
-        ll = candidate_logliks(r['block_counts'], noise, model['phis'])
+        c = model.get('purity') or 0.0
+        ll = candidate_logliks(r['block_counts'], noise, model['phis'], c)
         if ll is not None:
-            r['P_artefact'], r['WS_learned'] = artefact_posterior(ll, model)
+            r['P_artefact'], r['DS_learned'] = artefact_posterior(ll, model)
+        if c > 0:
+            per_block = [artefact_posterior(x, single)[1] for x in
+                         (candidate_logliks([b], noise, (phi0,), c) for b in r['block_counts']) if x is not None]
+            if per_block:
+                r['DS'] = statistics.mean(per_block)
+    if cfg is not None:
+        apply_classes(rows, models, cfg)
+
+
+def apply_classes(rows, models, cfg):
+    """
+    Class per scored row: contradicted (DS < --qc-ds-low), supported (P_artefact <= the cell's threshold: the largest
+    set of candidates with expected FDR <= --max-fdr, and P_artefact <= --max-call-p), intermediate otherwise.
+    Without a fitted artefact model: supported = DS >= --qc-ds-high (fixed threshold). The threshold is set per variant
+    type on the candidates outside copy-number regions; rows in such regions get a class too, flagged by 'cnv'.
+    """
+    for kind in ('SNV', 'indel'):
+        model = (models or {}).get(kind) or {}
+        ps = [r['P_artefact'] for _, _, r in rows if r['kind'] == kind and r.get('candidate') and not r.get('cnv')
+              and r.get('P_artefact') is not None]
+        t = fdr_threshold(ps, cfg['max_fdr']) if ps else None
+        if t is not None:
+            t = min(t, cfg['max_call_p'])
+        if model:
+            sel = [p for p in ps if t is not None and p <= t]
+            model['fdr_threshold'] = t
+            model['n_supported'] = len(sel)
+            model['expected_fdr'] = statistics.mean(sel) if sel else float('nan')
+        for _, _, r in rows:
+            if r['kind'] != kind:
+                continue
+            if r.get('DS') is None:
+                r['class'] = None
+            elif r['DS'] < cfg['qc_ds_low']:
+                r['class'] = 'contradicted'
+            elif r.get('P_artefact') is not None:
+                r['class'] = 'supported' if t is not None and r['P_artefact'] <= t else 'intermediate'
+            else:
+                r['class'] = 'supported' if r['DS'] >= cfg['qc_ds_high'] else 'intermediate'
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1261,10 +1361,10 @@ def score_variant(var, cell, ghets, noise, phase=None):
             scores_single.append(s)
         elif informative:
             wn = noise_w(noise, c['Ra'] + c['Rr'] + c['Aa'] + c['Ar'], abs(gpos0 - pos0))
-            s = ws_haplotype(c['Ra'], c['Rr'], c['Aa'], c['Ar'], eps, phi, wn, q_noisy)
+            s = ds_haplotype(c['Ra'], c['Rr'], c['Aa'], c['Ar'], eps, phi, wn, q_noisy)
             scores.append(s)
-            scores_fixed.append(ws_haplotype(c['Ra'], c['Rr'], c['Aa'], c['Ar'], eps_fixed, phi))
-            scores_single.append(ws_haplotype(c['Ra'], c['Rr'], c['Aa'], c['Ar'], eps_single, phi))
+            scores_fixed.append(ds_haplotype(c['Ra'], c['Rr'], c['Aa'], c['Ar'], eps_fixed, phi))
+            scores_single.append(ds_haplotype(c['Ra'], c['Rr'], c['Aa'], c['Ar'], eps_single, phi))
         else:
             s = None
         details.append('%d:Ra%d,Rr%d,Aa%d,Ar%d,o%d:%s' % (gpos0 + 1, c['Ra'], c['Rr'], c['Aa'], c['Ar'], c['n_other'],
@@ -1318,9 +1418,9 @@ def score_variant(var, cell, ghets, noise, phase=None):
         wn = noise_w(noise, b['h0a'] + b['h0r'] + b['h1a'] + b['h1r'], b['dist'])
         block_w.append(wn)
         block_counts.append((b['h0a'], b['h0r'], b['h1a'], b['h1r'], wn))
-        pooled.append(ws_haplotype(b['h0a'], b['h0r'], b['h1a'], b['h1r'], eps, phi, wn, q_noisy))
-        pooled_fixed.append(ws_haplotype(b['h0a'], b['h0r'], b['h1a'], b['h1r'], eps_fixed, phi))
-        pooled_single.append(ws_haplotype(b['h0a'], b['h0r'], b['h1a'], b['h1r'], eps_single, phi))
+        pooled.append(ds_haplotype(b['h0a'], b['h0r'], b['h1a'], b['h1r'], eps, phi, wn, q_noisy))
+        pooled_fixed.append(ds_haplotype(b['h0a'], b['h0r'], b['h1a'], b['h1r'], eps_fixed, phi))
+        pooled_single.append(ds_haplotype(b['h0a'], b['h0r'], b['h1a'], b['h1r'], eps_single, phi))
     ghet_mean = statistics.mean(scores) if scores else None
     use_pooled = CFG['ghet_pooling'] and not CFG['legacy_scoring']
 
@@ -1328,11 +1428,11 @@ def score_variant(var, cell, ghets, noise, phase=None):
         return statistics.mean(v) if v else None
     result.update({
         'composite_c': composite,
-        'WS': mean_or_none(pooled) if use_pooled else ghet_mean,
-        'WS_fixed': mean_or_none(pooled_fixed) if use_pooled else mean_or_none(scores_fixed),
-        'WS_single': mean_or_none(pooled_single) if use_pooled else mean_or_none(scores_single),
-        'WS_ghet_mean': ghet_mean,
-        'WS_min': min(scores) if scores else None,
+        'DS': mean_or_none(pooled) if use_pooled else ghet_mean,
+        'DS_fixed': mean_or_none(pooled_fixed) if use_pooled else mean_or_none(scores_fixed),
+        'DS_single': mean_or_none(pooled_single) if use_pooled else mean_or_none(scores_single),
+        'DS_ghet_mean': ghet_mean,
+        'DS_min': min(scores) if scores else None,
         'noise_w': mean_or_none(block_w) if use_pooled else None,
         'block_counts': block_counts if use_pooled else [],
         'haplotype_blocks': len(pooled),
@@ -1362,6 +1462,45 @@ def iter_bin_records(vf, chrom, bin_start, bin_end):
     for rec in it:
         if bin_start <= rec.pos <= bin_end:
             yield rec
+
+
+def load_cnv_table(path, cells):
+    """{cell: {chrom: [(start, end, label)]}} from the --cnv-table TSV; label e.g. 'CN3', 'CN1', 'LOH', 'CN3,LOH'.
+    Rows with copy number 2 and no LOH are ignored."""
+    if not os.path.exists(path):
+        sys.exit('dioscuri: --cnv-table %s not found' % path)
+    out = {}
+    with open(path, encoding='utf-8-sig') as f:
+        head = [h.strip().lower() for h in f.readline().rstrip('\n').split('\t')]
+        need = ('sample', 'chrom', 'start', 'end')
+        if any(n not in head for n in need):
+            sys.exit('dioscuri: --cnv-table needs the columns %s (tab-separated, with header)' % ', '.join(need))
+        for line in f:
+            c = dict(zip(head, line.rstrip('\n').split('\t')))
+            if not c.get('sample') or c['sample'] not in cells:
+                continue
+            cn = c.get('copy_number', '').strip()
+            loh = c.get('loh', '').strip().lower() in ('yes', 'y', 'true', '1')
+            parts = ([] if cn in ('', '2', 'NA') else ['CN%s' % cn]) + (['LOH'] if loh else [])
+            if not parts and 'copy_number' in head:
+                continue
+            label = ','.join(parts) or 'altered'
+            out.setdefault(c['sample'], {}).setdefault(c['chrom'], []).append((int(c['start']), int(c['end']), label))
+    for chroms in out.values():
+        for v in chroms.values():
+            v.sort()
+    return out
+
+
+def cnv_label(cnv, cell, chrom, pos1):
+    """Label of the --cnv-table region containing chrom:pos1 in this cell, or None."""
+    if not cnv or cell not in cnv:
+        return None
+    regions = cnv[cell].get(chrom) or cnv[cell].get(chrom[3:] if chrom.startswith('chr') else 'chr' + chrom) or ()
+    for start, end, label in regions:          # a few regions per chromosome
+        if start <= pos1 <= end:
+            return label
+    return None
 
 
 def score_bin(task):
@@ -1395,6 +1534,7 @@ def score_bin(task):
                 ad = call['AD']
                 if ad is not None and len(ad) > 1 and None not in ad[:2] and sum(a for a in ad if a) > 0:
                     res['vaf'] = ad[1] / sum(a for a in ad if a)
+            res['cnv'] = cnv_label(CFG.get('cnv'), cell, var['chrom'], var['pos0'] + 1)
             per_cell[cell] = res
         results.append(((rec.pos, rec.ref, rec.alts), per_cell))
     return results
@@ -1687,9 +1827,9 @@ def bam_samples(paths):
             rgs = bam.header.to_dict().get('RG', [])
             names = sorted({rg['SM'] for rg in rgs if 'SM' in rg})
             if not names:
-                sys.exit('walker: no read group with an SM tag in %s' % path)
+                sys.exit('dioscuri: no read group with an SM tag in %s' % path)
             if len(names) > 1:
-                sys.exit('walker: more than one SM tag in %s (%s)' % (path, ', '.join(names)))
+                sys.exit('dioscuri: more than one SM tag in %s (%s)' % (path, ', '.join(names)))
             out.setdefault(names[0], []).append(os.path.abspath(path))
     return out
 
@@ -1704,8 +1844,8 @@ def contig_order(vcf_path, header):
 # ---------------------------------------------------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------------------------------------------------
-TXT_COLUMNS = ['sample', 'chrom', 'pos', 'ref', 'alt', 'type', 'WS', 'WS_ghet_mean', 'WS_min', 'WS_fixed_epsilon',
-               'WS_single_epsilon', 'WS_learned', 'P_artefact', 'haplotype_blocks', 'read_backed_blocks', 'blocks_joined_by_phase', 'mut_hap_alt',
+TXT_COLUMNS = ['sample', 'chrom', 'pos', 'ref', 'alt', 'type', 'DS', 'DS_ghet_mean', 'DS_min', 'DS_fixed_epsilon',
+               'DS_single_epsilon', 'DS_learned', 'P_artefact', 'class', 'cnv', 'haplotype_blocks', 'read_backed_blocks', 'blocks_joined_by_phase', 'mut_hap_alt',
                'mut_hap_ref', 'other_hap_alt', 'other_hap_ref', 'pooled_other', 'ghets_in_window', 'ghets_linked',
                'ghets_informative', 'ghets_qc_failed', 'fragments', 'same_read_fragments', 'mate_only_fragments',
                'n_cis', 'n_trans', 'n_other', 'discordant_fraction', 'noise_w', 'composite_c', 'nearest_ghet_bp', 'vaf',
@@ -1730,35 +1870,41 @@ def fmt(x, digits=6):
 
 
 def add_header_lines(header, cfg, eps_res):
-    header.add_line('##walkerVersion=%s' % __version__)
-    header.add_line('##walkerCommand=%s' % ' '.join(cfg['argv']))
+    header.add_line('##dioscuriVersion=%s' % __version__)
+    header.add_line('##dioscuriCommand=%s' % ' '.join(cfg['argv']))
     for cell in cfg['cells']:
         nz = eps_res[cell]['noise']
         extra = ''
         if nz['model'] == 'mixture':
             extra = ',NoisyLocusDiscordance=%s,NoisyLocusShareCoef="%s",NoisyLocusShareCaps="%s"' % (
                 fmt(nz['q']), ' '.join(fmt(x, 5) for x in nz['w_coef']), ' '.join(str(x) for x in nz['caps']))
-        header.add_line('##walkerEpsilon=<Sample=%s,Epsilon=%s,Model=%s,SinglePooledEpsilon=%s,Status="%s"%s>' % (
+        header.add_line('##dioscuriEpsilon=<Sample=%s,Epsilon=%s,Model=%s,SinglePooledEpsilon=%s,Status="%s"%s>' % (
             cell, fmt(nz['eps']), nz['model'], fmt(nz['eps_single']), nz['status'], extra))
         for kind, am in sorted((eps_res[cell].get('artefact') or {}).items()):
-            line = '##walkerArtefactModel=<Sample=%s,Type=%s,Status="%s",Candidates=%d' % (
+            line = '##dioscuriArtefactModel=<Sample=%s,Type=%s,Status="%s",Candidates=%d' % (
                 cell, kind, am['status'], am['n_fit'])
             if 'prior' in am:
-                line += ',Prior=%s,MeanPhi=%s,PhiGrid="%s",PhiWeights="%s"' % (
-                    fmt(am['prior'], 4), fmt(am['mean_phi'], 4), ' '.join(fmt(x) for x in am['phis']),
-                    ' '.join(fmt(x, 4) for x in am['weights']))
+                line += (',Prior=%s,MeanPhi=%s,PhiGrid="%s",PhiWeights="%s",Purity=%s,MaxFDR=%s,FdrThreshold=%s,'
+                         'Supported=%s' % (
+                             fmt(am['prior'], 4), fmt(am['mean_phi'], 4), ' '.join(fmt(x) for x in am['phis']),
+                             ' '.join(fmt(x, 4) for x in am['weights']), fmt(am.get('purity'), 3), fmt(cfg['max_fdr']),
+                             fmt(am.get('fdr_threshold'), 4), am.get('n_supported', 'NA')))
             header.add_line(line + '>')
     defs = [
-        ('WS', '1', 'Float', 'Walker score: phred-scaled probability that the linked-read pattern is not explained by '
-                             'an artefact (mean over informative gHets)'),
-        ('WSN', '1', 'Integer', 'Walker: number of informative gHets'),
-        ('WSB', '1', 'Integer', 'Walker: number of informative haplotype blocks (WS = mean over blocks)'),
-        ('WSF', '1', 'Integer', 'Walker: number of informative fragments (read pairs)'),
-        ('WSD', '1', 'Float', 'Walker: discordant fraction (REF fragments on the mutated haplotype / all fragments on '
+        ('DS', '1', 'Float', 'Dioscuri score: phred-scaled probability that the linked-read pattern is not explained '
+                             'by an artefact on half of the haplotype\'s copies (equal priors; mean over haplotype '
+                             'blocks)'),
+        ('DSC', '1', 'String', 'Dioscuri class: supported (in the largest set with expected FDR <= the cell\'s '
+                               'MaxFDR, see ##dioscuriArtefactModel), contradicted (DS < 1) or intermediate'),
+        ('DSR', '1', 'String', 'Dioscuri: copy-number / LOH region of --cnv-table (class less reliable there)'),
+        ('DSN', '1', 'Integer', 'Dioscuri: number of informative gHets'),
+        ('DSB', '1', 'Integer', 'Dioscuri: number of informative haplotype blocks (DS = mean over blocks)'),
+        ('DSF', '1', 'Integer', 'Dioscuri: number of informative fragments (read pairs)'),
+        ('DSD', '1', 'Float', 'Dioscuri: discordant fraction (REF fragments on the mutated haplotype / all fragments on '
                               'it)'),
-        ('WSP', '1', 'Float', 'Walker: posterior probability that the variant is a PTA artefact (learned per cell: '
-                              'artefact prior and distribution of the artefact fraction phi; artefacts on all copies '
-                              'of their haplotype are not detectable, so this is a lower bound)'),
+        ('DSP', '1', 'Float', 'Dioscuri: posterior probability that the variant is a PTA artefact (learned per cell: '
+                              'artefact prior, distribution of the artefact fraction phi, purity; artefacts on all '
+                              'copies of their haplotype are not detectable)'),
     ]
     for fid, num, typ, desc in defs:
         if fid in header.formats:
@@ -1768,7 +1914,7 @@ def add_header_lines(header, cfg, eps_res):
 
 def score_all(cfg, bins, eps_res):
     """Pass 2a: score every bin; then (pass 2b) fit the learned artefact model per cell on the scored candidates
-    and add P_artefact / WS_learned. Returns [results per bin] and {cell: [(chrom, pos, result)]}."""
+    and add P_artefact / DS_learned. Returns [results per bin] and {cell: [(chrom, pos, result)]}."""
     scored_bins = list(run_tasks(score_bin, bins, dict(cfg), cfg['threads']))
     qc_rows = collections.defaultdict(list)
     for (chrom, _, _), results in zip(bins, scored_bins):
@@ -1780,7 +1926,7 @@ def score_all(cfg, bins, eps_res):
         if cfg.get('artefact_model'):
             models = estimate_artefact_model(cfg, qc_rows[cell], eps_res[cell]['noise'])
         eps_res[cell]['artefact'] = models
-        apply_artefact_model(qc_rows[cell], eps_res[cell]['noise'], models)
+        apply_artefact_model(qc_rows[cell], eps_res[cell]['noise'], models, cfg)
     return scored_bins, qc_rows
 
 
@@ -1790,40 +1936,45 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
     scored_bins, qc_rows = score_all(cfg, bins, eps_res)
     vf_in = pysam.VariantFile(cfg['somatic'])
     add_header_lines(vf_in.header, cfg, eps_res)
-    vcf_out = pysam.VariantFile(prefix + '.walker.vcf', 'w', header=vf_in.header) if 'vcf' in formats else None
-    bed_out = open(prefix + '.walker.bed', 'w', encoding='utf-8') if 'bed' in formats else None
-    txt_out = open(prefix + '.walker.txt', 'w', encoding='utf-8') if 'txt' in formats else None
+    vcf_out = pysam.VariantFile(prefix + '.dioscuri.vcf', 'w', header=vf_in.header) if 'vcf' in formats else None
+    bed_out = open(prefix + '.dioscuri.bed', 'w', encoding='utf-8') if 'bed' in formats else None
+    txt_out = open(prefix + '.dioscuri.txt', 'w', encoding='utf-8') if 'txt' in formats else None
     if txt_out:
         txt_out.write('\t'.join(TXT_COLUMNS) + '\n')
     n_in = n_out = 0
     for (chrom, bs, be), results in zip(bins, scored_bins):
         records = list(iter_bin_records(vf_in, chrom, bs, be))
         if len(records) != len(results):
-            sys.exit('walker: internal error, record count mismatch in %s:%d-%d' % (chrom, bs, be))
+            sys.exit('dioscuri: internal error, record count mismatch in %s:%d-%d' % (chrom, bs, be))
         for rec, (key, per_cell) in zip(records, results):
             if key != (rec.pos, rec.ref, rec.alts):
-                sys.exit('walker: internal error, record order mismatch at %s:%d' % (chrom, rec.pos))
+                sys.exit('dioscuri: internal error, record order mismatch at %s:%d' % (chrom, rec.pos))
             n_in += 1
             for cell, res in per_cell.items():
                 alt = rec.alts[0] if rec.alts else '.'
-                if res['WS'] is not None:
+                if res['DS'] is not None:
                     if vcf_out:
                         call = rec.samples[cell]
-                        call['WS'] = round(res['WS'], 4)
-                        call['WSN'] = res['ghets_informative']
-                        call['WSB'] = res['haplotype_blocks']
-                        call['WSF'] = res['fragments']
+                        call['DS'] = round(res['DS'], 4)
+                        call['DSN'] = res['ghets_informative']
+                        call['DSB'] = res['haplotype_blocks']
+                        call['DSF'] = res['fragments']
                         if res['discordant_fraction'] is not None:
-                            call['WSD'] = round(res['discordant_fraction'], 4)
+                            call['DSD'] = round(res['discordant_fraction'], 4)
                         if res.get('P_artefact') is not None:
-                            call['WSP'] = round(res['P_artefact'], 5)
+                            call['DSP'] = round(res['P_artefact'], 5)
+                        if res.get('class'):
+                            call['DSC'] = res['class']
+                        if res.get('cnv'):
+                            call['DSR'] = res['cnv'].replace(',', '_')
                     if bed_out:
-                        bed_out.write('%s\t%d\t%d\t%s\t%s\n' % (chrom, rec.pos - 1, rec.pos, cell, fmt(res['WS'])))
+                        bed_out.write('%s\t%d\t%d\t%s\t%s\n' % (chrom, rec.pos - 1, rec.pos, cell, fmt(res['DS'])))
                 if txt_out:
-                    txt_out.write('\t'.join([cell, chrom, str(rec.pos), rec.ref, alt, res['kind'], fmt(res['WS']),
-                                             fmt(res['WS_ghet_mean']), fmt(res['WS_min']), fmt(res['WS_fixed']),
-                                             fmt(res['WS_single']), fmt(res.get('WS_learned')),
-                                             fmt(res.get('P_artefact'), 5), fmt(res['haplotype_blocks']), fmt(res['read_backed_blocks']),
+                    txt_out.write('\t'.join([cell, chrom, str(rec.pos), rec.ref, alt, res['kind'], fmt(res['DS']),
+                                             fmt(res['DS_ghet_mean']), fmt(res['DS_min']), fmt(res['DS_fixed']),
+                                             fmt(res['DS_single']), fmt(res.get('DS_learned')),
+                                             fmt(res.get('P_artefact'), 5), res.get('class') or 'NA',
+                                             res.get('cnv') or '.', fmt(res['haplotype_blocks']), fmt(res['read_backed_blocks']),
                                              fmt(res['blocks_joined_by_phase']), fmt(res['mut_hap_alt']),
                                              fmt(res['mut_hap_ref']), fmt(res['other_hap_alt']),
                                              fmt(res['other_hap_ref']), fmt(res['pooled_other']),
@@ -1841,12 +1992,12 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
                 n_out += 1
     total = sum(1 for _ in pysam.VariantFile(cfg['somatic']))
     if n_in != total or (vcf_out and n_out != total):
-        sys.exit('walker: internal error, %d input records but %d processed / %d written' % (total, n_in, n_out))
+        sys.exit('dioscuri: internal error, %d input records but %d processed / %d written' % (total, n_in, n_out))
     for f in (vcf_out, bed_out, txt_out):
         if f:
             f.close()
     if 'txt' in formats:
-        with open(prefix + '.walker.pairs.txt', 'w', encoding='utf-8') as out:
+        with open(prefix + '.dioscuri.pairs.txt', 'w', encoding='utf-8') as out:
             out.write('sample\tchrom\tpos1\tpos2\tRR\tRA\tAR\tAA\tshapeit\tstatus\n')
             for cell in cfg['cells']:
                 for row in pair_rows[cell]:
@@ -1858,12 +2009,21 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
 # ---------------------------------------------------------------------------------------------------------------------
 # QC metrics and report
 # ---------------------------------------------------------------------------------------------------------------------
-def ws_class(ws, cfg):
+def row_class(r, cfg):
+    """The candidate's class (per-cell FDR classes, apply_classes); DS thresholds if no class was set."""
+    c = r.get('class')
+    if c:
+        return c
+    return ds_class(r.get('DS'), cfg)
+
+
+def ds_class(ws, cfg):
+    """Class from fixed DS thresholds (--qc-ds-low / --qc-ds-high): used for comparisons between DS variants."""
     if ws is None:
         return 'unscored'
-    if ws < cfg['qc_ws_low']:
+    if ws < cfg['qc_ds_low']:
         return 'contradicted'
-    if ws >= cfg['qc_ws_high']:
+    if ws >= cfg['qc_ds_high']:
         return 'supported'
     return 'intermediate'
 
@@ -1908,7 +2068,7 @@ def load_signatures(path, exclude):
                 rows[fields[0]] = fields[1:]
     missing = [c for c in SBS96 if c not in rows]
     if missing:
-        sys.exit('walker: %s lacks %d of the 96 channels (e.g. %s)' % (path, len(missing), missing[0]))
+        sys.exit('dioscuri: %s lacks %d of the 96 channels (e.g. %s)' % (path, len(missing), missing[0]))
     out = []
     for j, name in enumerate(header[1:]):
         if name in (exclude or []):
@@ -1924,7 +2084,7 @@ def profile_summary(cfg, rows):
     idx = {c: i for i, c in enumerate(SBS96)}
     out = {'mismatch': 0, 'no_context': 0, 'non_candidate': 0}
     counts = {}
-    for suffix, key in (('', 'WS'), (' (fixed eps)', 'WS_fixed')):
+    for suffix, key in (('', 'DS'), (' (fixed eps)', 'DS_fixed')):
         for cls in PROFILE_CLASSES:
             counts[cls + suffix] = [0] * 96
         for r in rows:
@@ -1942,11 +2102,12 @@ def profile_summary(cfg, rows):
             i = idx[ctx]
             counts['all candidates' + suffix][i] += 1
             ws = r[key]
+            cls = row_class(r, cfg) if key == 'DS' else ds_class(ws, cfg)
             if ws is None:
                 counts['unscored' + suffix][i] += 1
-            elif ws >= cfg['qc_ws_high']:
+            elif cls == 'supported':
                 counts['supported' + suffix][i] += 1
-            elif ws < cfg['qc_ws_low'] and r['fragments'] >= cfg['profile_min_fragments']:
+            elif cls == 'contradicted' and r['fragments'] >= cfg['profile_min_fragments']:
                 counts['contradicted' + suffix][i] += 1
     out['counts'] = counts
     out['n'] = {k: sum(v) for k, v in counts.items()}
@@ -1971,7 +2132,7 @@ def profile_summary(cfg, rows):
 
 def qc_metrics(cfg, cell, rows, eps):
     m = collections.OrderedDict()
-    m['walker_version'] = __version__
+    m['dioscuri_version'] = __version__
     nz = eps['noise']
     m['noise_model'] = nz['model']
     m['epsilon'] = nz['eps']
@@ -2017,6 +2178,13 @@ def qc_metrics(cfg, cell, rows, eps):
             m['signature_artefact_share_unscored_%s_fit_cosine' % name] = fit
     m['known_population_variants'] = sum(1 for _, _, r in rows if r.get('known'))
     am_all = eps.get('artefact') or {}
+    snv_am = am_all.get('SNV') or {}
+    m['purity_admixture'] = snv_am.get('purity', float('nan')) if am_all else float('nan')
+    m['purity_loglik_gain'] = snv_am.get('purity_loglik_gain', float('nan'))
+    m['max_fdr'] = cfg['max_fdr']
+    m['cnv_table'] = cfg.get('cnv_table') or 'none'
+    m['cnv_regions'] = sum(len(v) for v in (cfg.get('cnv') or {}).get(cell, {}).values())
+    m['candidates_in_cnv_regions'] = sum(1 for _, _, r in rows if r.get('candidate') and r.get('cnv'))
     for kind in ('SNV', 'indel'):
         am = am_all.get(kind) or {}
         m['artefact_model_%s_status' % kind] = am.get('status', 'not fitted')
@@ -2030,29 +2198,29 @@ def qc_metrics(cfg, cell, rows, eps):
         sel = [r for _, _, r in rows if r['kind'] == kind and r.get('candidate') and r.get('P_artefact') is not None]
         post = sorted(r['P_artefact'] for r in sel)
         m['%s_expected_true_among_scored_candidates' % kind] = sum(1 - x for x in post) if post else float('nan')
-        sup = [x for x in post if x <= cfg['posterior_supported']]
-        m['%s_supported_posterior' % kind] = len(sup)
-        m['%s_supported_posterior_expected_fdr' % kind] = statistics.mean(sup) if sup else float('nan')
-        ws_sup = [r['P_artefact'] for r in sel if ws_class(r['WS'], cfg) == 'supported']
-        m['%s_supported_ws_expected_fdr' % kind] = statistics.mean(ws_sup) if ws_sup else float('nan')
+        m['%s_fdr_threshold' % kind] = am.get('fdr_threshold') if am.get('fdr_threshold') is not None else float('nan')
+        sup = [r['P_artefact'] for r in sel if r.get('class') == 'supported' and not r.get('cnv')]
+        m['%s_supported_expected_fdr' % kind] = statistics.mean(sup) if sup else float('nan')
+        ds_sup = [r['P_artefact'] for r in sel if ds_class(r['DS'], cfg) == 'supported']
+        m['%s_ds_high_expected_fdr' % kind] = statistics.mean(ds_sup) if ds_sup else float('nan')
     for kind in ('all', 'SNV', 'indel'):
         sel = [r for _, _, r in rows if kind == 'all' or r['kind'] == kind]
-        scored = [r for r in sel if r['WS'] is not None]
+        scored = [r for r in sel if r['DS'] is not None]
         m['%s_eligible' % kind] = len(sel)
         m['%s_with_ghet_in_window' % kind] = sum(1 for r in sel if r['ghets_in_window'] > 0)
         m['%s_scored' % kind] = len(scored)
         m['%s_scored_fraction' % kind] = len(scored) / len(sel) if sel else float('nan')
         m['%s_scorable_same_read_only' % kind] = sum(1 for r in sel if r['same_read_fragments'] > 0)
-        ws = sorted(r['WS'] for r in scored)
-        m['%s_WS_median' % kind] = statistics.median(ws) if ws else float('nan')
+        ws = sorted(r['DS'] for r in scored)
+        m['%s_DS_median' % kind] = statistics.median(ws) if ws else float('nan')
         for cls in ('contradicted', 'intermediate', 'supported'):
-            m['%s_%s' % (kind, cls)] = sum(1 for r in scored if ws_class(r['WS'], cfg) == cls)
-            m['%s_%s_fixed_epsilon' % (kind, cls)] = sum(1 for r in scored if ws_class(r['WS_fixed'], cfg) == cls)
-            m['%s_%s_single_epsilon' % (kind, cls)] = sum(1 for r in scored if ws_class(r['WS_single'], cfg) == cls)
+            m['%s_%s' % (kind, cls)] = sum(1 for r in scored if row_class(r, cfg) == cls)
+            m['%s_%s_fixed_epsilon' % (kind, cls)] = sum(1 for r in scored if ds_class(r['DS_fixed'], cfg) == cls)
+            m['%s_%s_single_epsilon' % (kind, cls)] = sum(1 for r in scored if ds_class(r['DS_single'], cfg) == cls)
         m['%s_class_changed_vs_fixed_epsilon' % kind] = sum(
-            1 for r in scored if ws_class(r['WS'], cfg) != ws_class(r['WS_fixed'], cfg))
+            1 for r in scored if ds_class(r['DS'], cfg) != ds_class(r['DS_fixed'], cfg))
         m['%s_class_changed_vs_single_epsilon' % kind] = sum(
-            1 for r in scored if ws_class(r['WS'], cfg) != ws_class(r['WS_single'], cfg))
+            1 for r in scored if ds_class(r['DS'], cfg) != ds_class(r['DS_single'], cfg))
         m['%s_ghets_qc_failed' % kind] = sum(r.get('ghets_qc_failed') or 0 for r in sel)
         frag = [r['fragments'] for r in scored]
         m['%s_fragments_median' % kind] = statistics.median(frag) if frag else float('nan')
@@ -2062,7 +2230,7 @@ def qc_metrics(cfg, cell, rows, eps):
 
 
 def write_qc_tsv(cfg, metrics):
-    with open(cfg['output'] + '.walker.qc.tsv', 'w', encoding='utf-8') as out:
+    with open(cfg['output'] + '.dioscuri.qc.tsv', 'w', encoding='utf-8') as out:
         out.write('sample\tmetric\tvalue\n')
         for cell, m in metrics.items():
             for k, v in m.items():
@@ -2098,7 +2266,7 @@ def _qc_style(ax, grid='y'):
 
 def _qc_title(fig, cell, title, sub=None):
     fig.text(0.04, 0.955, title, fontsize=14, weight='bold', color=QC_INK, va='top')
-    fig.text(0.96, 0.955, 'Walker %s QC - %s' % (__version__, cell), fontsize=8.5, color=QC_INK2, va='top',
+    fig.text(0.96, 0.955, 'Dioscuri %s QC - %s' % (__version__, cell), fontsize=8.5, color=QC_INK2, va='top',
              ha='right')
     if sub:
         fig.text(0.04, 0.915, sub, fontsize=8.5, color=QC_INK2, va='top')
@@ -2120,7 +2288,7 @@ def _log1p10(x):
     return math.log10(1 + x)
 
 
-def _ws_axis(ax, top, axis='x'):
+def _ds_axis(ax, top, axis='x'):
     vals = [v for v in (0, 1, 3, 10, 30, 100, 300, 1000) if _log1p10(v) <= top]
     if axis == 'x':
         ax.set_xticks([_log1p10(v) for v in vals])
@@ -2131,7 +2299,7 @@ def _ws_axis(ax, top, axis='x'):
 
 
 def _class_bands(ax, cfg, top, axis='y'):
-    lo, hi = _log1p10(cfg['qc_ws_low']), _log1p10(cfg['qc_ws_high'])
+    lo, hi = _log1p10(cfg['qc_ds_low']), _log1p10(cfg['qc_ds_high'])
     span = ax.axhspan if axis == 'y' else ax.axvspan
     span(0, lo, color=CLASS_FILL['contradicted'], lw=0, zorder=0)
     span(lo, hi, color=CLASS_FILL['intermediate'], lw=0, zorder=0)
@@ -2179,10 +2347,18 @@ def qc_warnings(cfg, m, eps, burden_cell, ps):
                        '--signature-check.' % ', '.join(n for n, _ in signature_check_collinear(cfg['signature_check'])))
         if not am['converged']:
             out.append('Artefact model EM did not converge (%d iterations).' % am['iterations'])
-        fdr = m.get('SNV_supported_ws_expected_fdr', float('nan'))
+        c = am.get('purity') or 0.0
+        if c >= ADMIXTURE_WARN:
+            out.append('Possible admixture: about %.0f%% of the DNA seems to come from a cell without the somatic '
+                       'mutations (ambient DNA, a partial doublet); true mutations show REF on their haplotype. '
+                       'Accounted for in DS / P_artefact; check the cell.' % (100 * c))
+        fdr = m.get('SNV_ds_high_expected_fdr', float('nan'))
         if fdr == fdr and fdr > 0.2:
-            out.append('WS-supported SNVs: expected FDR %.2f under the learned model (a lower bound); P_artefact '
-                       'ranks candidates better than WS.' % fdr)
+            out.append('DS >= %g alone would have an expected FDR of %.2f in this cell: use the classes (per-cell FDR), '
+                       'not a fixed DS threshold.' % (cfg['qc_ds_high'], fdr))
+    if m.get('candidates_in_cnv_regions'):
+        out.append('%d candidates lie in copy-number / LOH regions (--cnv-table): left out of the model fit; their '
+                   'classes are less reliable.' % m['candidates_in_cnv_regions'])
     if m.get('SNV_scored', 0) == 0:
         out.append('No SNV could be scored (no informative gHet).')
     return out
@@ -2225,8 +2401,8 @@ def qc_page_overview(pdf, plt, cfg, cell, m, eps, rows, pair_rows, burden_cell, 
             100 * eps['phase_agreement'], eps['phase_pairs_compared'])
     block('Background discordance', txt)
     # classes table
-    fig.text(0.04, cursor[0], 'Walker classes (WS < %s contradicted, >= %s supported)' % (
-        fmt(cfg['qc_ws_low']), fmt(cfg['qc_ws_high'])), fontsize=10.5, weight='bold', color=QC_INK, va='top')
+    fig.text(0.04, cursor[0], 'Dioscuri classes (supported: expected FDR <= %s per cell; contradicted: DS < %s)' % (
+        fmt(cfg['max_fdr']), fmt(cfg['qc_ds_low'])), fontsize=10.5, weight='bold', color=QC_INK, va='top')
     cursor[0] -= 0.035
     head = ['', 'eligible', 'scored', 'contradicted', 'intermediate', 'supported', 'changed*']
     cols_x = [0.04, 0.11, 0.17, 0.23, 0.32, 0.41, 0.49]
@@ -2254,12 +2430,14 @@ def qc_page_overview(pdf, plt, cfg, cell, m, eps, rows, pair_rows, burden_cell, 
     block('Mutation burden (autosomal SNVs per diploid genome, linked reads)', btxt)
     snv_am = (eps.get('artefact') or {}).get('SNV') or {}
     if 'prior' in snv_am:
-        atxt = ('Artefact prior %.2f, mean phi %.2f (%d candidate SNVs). Expected true among them: %.0f. Supported by '
-                'posterior (P_artefact <= %g): %d, expected FDR %s; WS-supported: expected FDR %s (lower bounds).' % (
-                    snv_am['prior'], snv_am['mean_phi'], snv_am['n_fit'],
-                    m['SNV_expected_true_among_scored_candidates'], cfg['posterior_supported'],
-                    m['SNV_supported_posterior'], fmt(m['SNV_supported_posterior_expected_fdr'], 2),
-                    fmt(m['SNV_supported_ws_expected_fdr'], 2)))
+        atxt = ('Artefact prior %.2f, mean phi %.2f (%d candidate SNVs); purity: admixture %.0f%%. Expected true among '
+                'them: %.0f. Supported (expected FDR <= %g): %d SNVs, P_artefact <= %s, expected FDR %s. For comparison '
+                'DS >= %g: expected FDR %s. FDRs are model-based (artefacts on all copies of their haplotype are not '
+                'seen).' % (
+                    snv_am['prior'], snv_am['mean_phi'], snv_am['n_fit'], 100 * (snv_am.get('purity') or 0),
+                    m['SNV_expected_true_among_scored_candidates'], cfg['max_fdr'], m['SNV_supported'],
+                    fmt(m['SNV_fdr_threshold'], 3), fmt(m['SNV_supported_expected_fdr'], 2), cfg['qc_ds_high'],
+                    fmt(m['SNV_ds_high_expected_fdr'], 2)))
     else:
         atxt = 'not fitted: %s' % snv_am.get('status', 'disabled (--no-artefact-model, legacy or no pooling)')
     block('Learned artefact model', atxt)
@@ -2289,8 +2467,8 @@ def qc_page_overview(pdf, plt, cfg, cell, m, eps, rows, pair_rows, burden_cell, 
     if warns:
         fig.text(0.62, 0.40, '\n'.join(_wrap('- ' + wt, 62) for wt in warns[:8]), fontsize=8, va='top',
                  color='#b03a2e', linespacing=1.45)
-    _qc_footer(fig, 'Classes and thresholds: --qc-ws-low / --qc-ws-high. * changed = class differs from the score with '
-                    'one pooled epsilon per cell (WS_single_epsilon).')
+    _qc_footer(fig, 'Classes and thresholds: --qc-ds-low / --qc-ds-high. * changed = class differs from the score with '
+                    'one pooled epsilon per cell (DS_single_epsilon).')
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -2385,36 +2563,36 @@ def qc_page_impact(pdf, plt, cfg, cell, eps, scored):
     nz = eps['noise']
     fig = plt.figure(figsize=(11.69, 8.27))
     _qc_title(fig, cell, 'Impact of the noise model on the scores',
-              'WS with the noise model (as written) vs WS with one pooled epsilon per cell (WS_single_epsilon) and '
+              'DS with the noise model (as written) vs DS with one pooled epsilon per cell (DS_single_epsilon) and '
               'with the fixed epsilon %s.' % fmt(cfg['epsilon_fixed'], 3))
     ax = fig.add_axes([0.06, 0.53, 0.38, 0.32])
     if scored:
-        top = max(_log1p10(max(r['WS'] for r in scored)), _log1p10(max(r['WS_single'] for r in scored))) + 0.1
+        top = max(_log1p10(max(r['DS'] for r in scored)), _log1p10(max(r['DS_single'] for r in scored))) + 0.1
         _class_bands(ax, cfg, top)
         for kind in ('SNV', 'indel'):
             sel = [r for r in scored if r['kind'] == kind]
-            ax.scatter([_log1p10(r['WS_single']) for r in sel], [_log1p10(r['WS']) for r in sel], s=9, alpha=0.6,
+            ax.scatter([_log1p10(r['DS_single']) for r in sel], [_log1p10(r['DS']) for r in sel], s=9, alpha=0.6,
                        color=QC_COL[kind], label=kind, edgecolor='none', zorder=3)
         ax.plot([0, top], [0, top], color='0.6', lw=0.8, zorder=2)
         ax.set_xlim(0, top)
         ax.set_ylim(0, top)
-        _ws_axis(ax, top, 'x')
-        _ws_axis(ax, top, 'y')
+        _ds_axis(ax, top, 'x')
+        _ds_axis(ax, top, 'y')
         ax.legend(fontsize=7, frameon=False)
     else:
         _qc_empty(ax, 'no scored variants')
-    ax.set_xlabel('WS, single pooled epsilon (%s)' % fmt(nz['eps_single'], 3))
-    ax.set_ylabel('WS, noise model')
+    ax.set_xlabel('DS, single pooled epsilon (%s)' % fmt(nz['eps_single'], 3))
+    ax.set_ylabel('DS, noise model')
     _qc_style(ax, None)
-    ax.set_title('Per variant (background: classes of the noise-model WS)', fontsize=9, color=QC_INK, loc='left')
+    ax.set_title('Per variant (background: classes of the noise-model DS)', fontsize=9, color=QC_INK, loc='left')
     # class counts under the three noise settings
     ax = fig.add_axes([0.56, 0.53, 0.38, 0.32])
     classes = ['contradicted', 'intermediate', 'supported']
-    settings = [('fixed %s' % fmt(cfg['epsilon_fixed'], 3), 'WS_fixed'),
-                ('single %s' % fmt(nz['eps_single'], 3), 'WS_single'), ('noise model', 'WS')]
+    settings = [('fixed %s' % fmt(cfg['epsilon_fixed'], 3), 'DS_fixed'),
+                ('single %s' % fmt(nz['eps_single'], 3), 'DS_single'), ('noise model', 'DS')]
     width = 0.26
     for j, (lab, key) in enumerate(settings):
-        counts = [sum(1 for r in scored if ws_class(r[key], cfg) == c) for c in classes]
+        counts = [sum(1 for r in scored if ds_class(r[key], cfg) == c) for c in classes]
         xs = [i + (j - 1) * width for i in range(3)]
         ax.bar(xs, counts, width=width * 0.92, color=[CLASS_COL[c] for c in classes],
                alpha=[0.35, 0.65, 1.0][j], edgecolor='white')
@@ -2433,40 +2611,40 @@ def qc_page_impact(pdf, plt, cfg, cell, eps, scored):
     ns = list(range(1, 31))
     phi = cfg['artefact_fraction']
     for k_disc, colr in ((0, '#1b9e77'), (1, '#d95f02'), (2, '#7570b3')):
-        ax.plot(ns, [_log1p10(ws_haplotype(n, k_disc, 0, 0, nz['eps'], phi, noise_w(nz, n + k_disc, 150), nz['q']))
+        ax.plot(ns, [_log1p10(ds_haplotype(n, k_disc, 0, 0, nz['eps'], phi, noise_w(nz, n + k_disc, 150), nz['q']))
                      for n in ns], color=colr, lw=2, label='%d REF, noise model' % k_disc)
-        ax.plot(ns, [_log1p10(ws_haplotype(n, k_disc, 0, 0, nz['eps_single'], phi)) for n in ns], color=colr,
+        ax.plot(ns, [_log1p10(ds_haplotype(n, k_disc, 0, 0, nz['eps_single'], phi)) for n in ns], color=colr,
                 ls=':', lw=1.3, label='%d REF, single eps' % k_disc)
     top = ax.get_ylim()[1]
     _class_bands(ax, cfg, top)
     ax.set_xlim(1, 30)
     ax.set_ylim(0, top)
-    _ws_axis(ax, top, 'y')
+    _ds_axis(ax, top, 'y')
     ax.set_xlabel('ALT fragments on the mutated haplotype (one block, 150 bp; depth = ALT + REF)')
-    ax.set_ylabel('WS')
+    ax.set_ylabel('DS')
     ax.legend(fontsize=6.5, frameon=False, ncol=2)
     _qc_style(ax)
     ax.set_title('Score vs evidence: noise model vs single epsilon', fontsize=9, color=QC_INK, loc='left')
-    # WS vs informative fragments, coloured by the noisy-locus share
+    # DS vs informative fragments, coloured by the noisy-locus share
     ax = fig.add_axes([0.56, 0.1, 0.38, 0.32])
     sel = [r for r in scored if r.get('noise_w') is not None]
     if sel:
-        top = _log1p10(max(r['WS'] for r in sel)) + 0.1
+        top = _log1p10(max(r['DS'] for r in sel)) + 0.1
         _class_bands(ax, cfg, top)
-        sc = ax.scatter([r['fragments'] for r in sel], [_log1p10(r['WS']) for r in sel], s=10,
+        sc = ax.scatter([r['fragments'] for r in sel], [_log1p10(r['DS']) for r in sel], s=10,
                         c=[r['noise_w'] for r in sel], cmap='viridis', vmin=0, edgecolor='none', zorder=3)
         cb = fig.colorbar(sc, ax=ax, fraction=0.04, pad=0.01)
         cb.set_label('share of noisy loci w', fontsize=7)
         cb.ax.tick_params(labelsize=6.5)
         ax.set_ylim(0, top)
-        _ws_axis(ax, top, 'y')
+        _ds_axis(ax, top, 'y')
     else:
         _qc_empty(ax, 'no variants scored with the noise model')
     ax.set_xlabel('informative fragments')
-    ax.set_ylabel('WS, noise model')
+    ax.set_ylabel('DS, noise model')
     _qc_style(ax, None)
-    ax.set_title('WS vs depth', fontsize=9, color=QC_INK, loc='left')
-    _qc_footer(fig, 'Curves: walker.ws_haplotype with the cell\'s parameters; the noise-model curves use w at the '
+    ax.set_title('DS vs depth', fontsize=9, color=QC_INK, loc='left')
+    _qc_footer(fig, 'Curves: dioscuri.ds_haplotype with the cell\'s parameters; the noise-model curves use w at the '
                     'curve\'s depth and 150 bp.')
     pdf.savefig(fig)
     plt.close(fig)
@@ -2474,51 +2652,51 @@ def qc_page_impact(pdf, plt, cfg, cell, eps, scored):
 
 def qc_page_scores(pdf, plt, cfg, cell, scored):
     fig = plt.figure(figsize=(11.69, 8.27))
-    _qc_title(fig, cell, 'Walker scores', 'Background bands: contradicted / intermediate / supported.')
+    _qc_title(fig, cell, 'Dioscuri scores', 'Background bands: contradicted / intermediate / supported.')
     ax = fig.add_axes([0.06, 0.53, 0.38, 0.32])
     if scored:
-        top = _log1p10(max(r['WS'] for r in scored)) + 0.1
+        top = _log1p10(max(r['DS'] for r in scored)) + 0.1
         hb = [i / 10 for i in range(0, int(10 * top) + 2)]
         _class_bands(ax, cfg, top, 'x')
-        ax.hist([[_log1p10(r['WS']) for r in scored if r['kind'] == k] for k in ('SNV', 'indel')], bins=hb,
+        ax.hist([[_log1p10(r['DS']) for r in scored if r['kind'] == k] for k in ('SNV', 'indel')], bins=hb,
                 stacked=True, color=[QC_COL['SNV'], QC_COL['indel']], label=['SNV', 'indel'], zorder=3)
         ax.set_xlim(0, top)
-        _ws_axis(ax, top)
+        _ds_axis(ax, top)
         ax.legend(fontsize=7, frameon=False)
     else:
         _qc_empty(ax, 'no scored variants')
-    ax.set_xlabel('WS (log scale)')
+    ax.set_xlabel('DS (log scale)')
     ax.set_ylabel('variants')
     _qc_style(ax)
     ax = fig.add_axes([0.56, 0.53, 0.38, 0.32])
     sel = [r for r in scored if r['vaf'] is not None]
     if sel:
-        top = _log1p10(max(r['WS'] for r in sel)) + 0.1
+        top = _log1p10(max(r['DS'] for r in sel)) + 0.1
         _class_bands(ax, cfg, top)
         for kind in ('SNV', 'indel'):
             s2 = [r for r in sel if r['kind'] == kind]
-            ax.scatter([r['vaf'] for r in s2], [_log1p10(r['WS']) for r in s2], s=9, alpha=0.6, color=QC_COL[kind],
+            ax.scatter([r['vaf'] for r in s2], [_log1p10(r['DS']) for r in s2], s=9, alpha=0.6, color=QC_COL[kind],
                        label=kind, edgecolor='none', zorder=3)
         ax.set_ylim(0, top)
-        _ws_axis(ax, top, 'y')
+        _ds_axis(ax, top, 'y')
         ax.legend(fontsize=7, frameon=False)
     else:
         _qc_empty(ax, 'no VAF (FORMAT/AD) available')
     ax.set_xlabel('VAF in the cell')
-    ax.set_ylabel('WS')
+    ax.set_ylabel('DS')
     _qc_style(ax, None)
     ax = fig.add_axes([0.06, 0.1, 0.38, 0.32])
     if scored:
-        top = _log1p10(max(r['WS'] for r in scored)) + 0.1
+        top = _log1p10(max(r['DS'] for r in scored)) + 0.1
         _class_bands(ax, cfg, top)
-        ax.scatter([r['fragments'] for r in scored], [_log1p10(r['WS']) for r in scored], s=9, alpha=0.6,
+        ax.scatter([r['fragments'] for r in scored], [_log1p10(r['DS']) for r in scored], s=9, alpha=0.6,
                    c=[QC_COL[r['kind']] for r in scored], edgecolor='none', zorder=3)
         ax.set_ylim(0, top)
-        _ws_axis(ax, top, 'y')
+        _ds_axis(ax, top, 'y')
     else:
         _qc_empty(ax, 'no scored variants')
     ax.set_xlabel('informative fragments')
-    ax.set_ylabel('WS')
+    ax.set_ylabel('DS')
     _qc_style(ax, None)
     ax = fig.add_axes([0.56, 0.1, 0.38, 0.32])
     disc = [r['discordant_fraction'] for r in scored if r['fragments'] >= 3 and r['discordant_fraction'] is not None]
@@ -2549,7 +2727,7 @@ def qc_page_informativeness(pdf, plt, cfg, cell, rows, scored, qc_rows_cell):
     for a, b in zip(edges[:-1], edges[1:]):
         sel = [r for r in rows if r['nearest_ghet'] is not None and a <= r['nearest_ghet'] < b]
         if len(sel) >= QC_MIN_VARIANTS_BIN:
-            pts.append(((a + b) / 2, sum(1 for r in sel if r['WS'] is not None) / len(sel),
+            pts.append(((a + b) / 2, sum(1 for r in sel if r['DS'] is not None) / len(sel),
                         sum(1 for r in sel if r['same_read_fragments'] > 0) / len(sel), len(sel)))
     if pts:
         ax.plot([p[0] for p in pts], [p[1] for p in pts], 'o-', color=QC_COL['mate'],
@@ -2584,7 +2762,7 @@ def qc_page_informativeness(pdf, plt, cfg, cell, rows, scored, qc_rows_cell):
     for chrom, _, r in qc_rows_cell:
         c = per_chrom.setdefault(chrom, [0, 0])
         c[0] += 1
-        c[1] += int(r['WS'] is not None)
+        c[1] += int(r['DS'] is not None)
     if per_chrom:
         names = list(per_chrom)
         ax.bar(range(len(names)), [per_chrom[n][0] for n in names], color='0.82', label='eligible')
@@ -2616,14 +2794,14 @@ def qc_page_informativeness(pdf, plt, cfg, cell, rows, scored, qc_rows_cell):
 
 
 def qc_page_profiles(pdf, plt, cfg, cell, ps):
-    lo_thr, hi_thr = cfg['qc_ws_low'], cfg['qc_ws_high']
+    lo_thr, hi_thr = cfg['qc_ds_low'], cfg['qc_ds_high']
     fig = plt.figure(figsize=(11.69, 8.27))
-    _qc_title(fig, cell, '96-channel profiles of the candidate SNVs by Walker class',
-              'Same y-axis in every panel. Expected if Walker separates artefacts from true mutations: contradicted '
+    _qc_title(fig, cell, '96-channel profiles of the candidate SNVs by Dioscuri class',
+              'Same y-axis in every panel. Expected if Dioscuri separates artefacts from true mutations: contradicted '
               'and supported differ, unscored resembles a mix of both.')
     ymax = max((max(p) for p in (ps['profiles'][c] for c in PROFILE_CLASSES) if p), default=0.1) * 1.1
-    labels = {'supported': 'supported (WS >= %s)' % fmt(hi_thr),
-              'contradicted': 'contradicted (WS < %s, >= %d fragments)' % (fmt(lo_thr), cfg['profile_min_fragments']),
+    labels = {'supported': 'supported (DS >= %s)' % fmt(hi_thr),
+              'contradicted': 'contradicted (DS < %s, >= %d fragments)' % (fmt(lo_thr), cfg['profile_min_fragments']),
               'unscored': 'unscored (no informative gHet)', 'all candidates': 'all candidate SNVs'}
     for k, cls in enumerate(PROFILE_CLASSES):
         ax = fig.add_axes([0.06, 0.7 - k * 0.165, 0.9, 0.13])
@@ -2663,7 +2841,7 @@ def qc_page_profiles(pdf, plt, cfg, cell, ps):
 def qc_page_signatures(pdf, plt, cfg, cell, ps):
     sigs = ps['signatures']
     fig = plt.figure(figsize=(11.69, 8.27))
-    _qc_title(fig, cell, 'Walker classes vs reference signatures',
+    _qc_title(fig, cell, 'Dioscuri classes vs reference signatures',
               '%s; same y-axis in every panel.' % os.path.basename(cfg['signatures_path']))
     ncol = 2
     nrow = (len(sigs) + 1) // 2
@@ -2688,7 +2866,7 @@ def qc_page_signatures(pdf, plt, cfg, cell, ps):
         vals = [name[:22]] + [fmt(cos[c], 3) for c in classes] + [fmt(w, 3), fmt(fit, 3)]
         for x, t in zip(xs, vals):
             fig.text(x, y - 0.025 * (i + 1), t, fontsize=7.8, color=QC_INK)
-    _qc_footer(fig, 'Cosine similarity of each Walker class with each signature. Artefact share of unscored: '
+    _qc_footer(fig, 'Cosine similarity of each Dioscuri class with each signature. Artefact share of unscored: '
                     'least-squares w with unscored ~ w x signature + (1 - w) x supported (indicative).')
     pdf.savefig(fig)
     plt.close(fig)
@@ -2786,26 +2964,27 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
     if own_indel:
         ax.bar([x + shift for x in phis], ind['weights'], width=width, color=QC_COL['indel'],
                label='indel (%d)' % ind['n_fit'])
-    ax.axvline(cfg['artefact_fraction'], color=QC_INK2, ls='--', lw=1, label='phi in WS (%g)' % cfg['artefact_fraction'])
+    ax.axvline(cfg['artefact_fraction'], color=QC_INK2, ls='--', lw=1, label='phi in DS (%g)' % cfg['artefact_fraction'])
     ax.set_xlim(0, 1)
     ax.set_xlabel('artefact fraction phi (share of the haplotype\'s copies with ALT)')
     ax.set_ylabel('share of artefacts')
     ax.legend(fontsize=7, frameon=False, loc='upper right')
     _qc_style(ax)
     ax.set_title('A. Learned phi distribution', fontsize=9.5, color=QC_INK, loc='left', weight='bold')
-    # B: posterior by WS class
+    # B: posterior by DS class
     ax = fig.add_axes([0.39, 0.53, 0.26, 0.3])
     hb = [i / 20 for i in range(21)]
     classes = ('contradicted', 'intermediate', 'supported')
-    ax.hist([[r['P_artefact'] for r in sel if ws_class(r['WS'], cfg) == c] for c in classes], bins=hb,
-            stacked=True, color=[CLASS_COL[c] for c in classes], label=['WS ' + c for c in classes])
-    ax.axvline(cfg['posterior_supported'], color=QC_INK, ls=':', lw=1)
+    ax.hist([[r['P_artefact'] for r in sel if row_class(r, cfg) == c] for c in classes], bins=hb,
+            stacked=True, color=[CLASS_COL[c] for c in classes], label=classes)
+    if m.get('SNV_fdr_threshold') == m.get('SNV_fdr_threshold'):
+        ax.axvline(m['SNV_fdr_threshold'], color=QC_INK, ls=':', lw=1)
     ax.set_yscale('log')
     ax.set_xlabel('P_artefact')
     ax.set_ylabel('candidate SNVs')
     ax.legend(fontsize=7, frameon=False, loc='upper left')
     _qc_style(ax)
-    ax.set_title('B. Posterior by WS class', fontsize=9.5, color=QC_INK, loc='left', weight='bold')
+    ax.set_title('B. Posterior by class', fontsize=9.5, color=QC_INK, loc='left', weight='bold')
     # C: expected FDR vs number of calls
     ax = fig.add_axes([0.72, 0.53, 0.25, 0.3])
     post = sorted(r['P_artefact'] for r in sel)
@@ -2815,23 +2994,25 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
             tot += x
             cum.append(tot / i)
         ax.plot(range(1, len(post) + 1), cum, color=QC_COL['model'], lw=2)
-        n_sup = m['SNV_supported_posterior']
+        thr = m.get('SNV_fdr_threshold')
+        n_sup = sum(1 for x in post if thr == thr and thr is not None and x <= thr)
         if n_sup:
             ax.plot([n_sup], [cum[n_sup - 1]], 'o', color=QC_INK, ms=5)
-            ax.annotate('P <= %g: %d, FDR %.2f' % (cfg['posterior_supported'], n_sup, cum[n_sup - 1]),
+            ax.axhline(cfg['max_fdr'], color=QC_INK2, ls=':', lw=1)
+            ax.annotate('supported: %d, FDR %.2f' % (n_sup, cum[n_sup - 1]),
                         (n_sup, cum[n_sup - 1]), xytext=(6, 8), textcoords='offset points', fontsize=7)
-        ws_sup = [r['P_artefact'] for r in sel if ws_class(r['WS'], cfg) == 'supported']
-        if ws_sup:
-            ax.plot([len(ws_sup)], [statistics.mean(ws_sup)], 's', color=CLASS_COL['supported'], ms=6)
-            ax.annotate('WS >= %g: %d, FDR %.2f' % (cfg['qc_ws_high'], len(ws_sup), statistics.mean(ws_sup)),
-                        (len(ws_sup), statistics.mean(ws_sup)), xytext=(-6, 10), textcoords='offset points',
+        ds_sup = [r['P_artefact'] for r in sel if ds_class(r['DS'], cfg) == 'supported']
+        if ds_sup:
+            ax.plot([len(ds_sup)], [statistics.mean(ds_sup)], 's', color=CLASS_COL['supported'], ms=6)
+            ax.annotate('DS >= %g: %d, FDR %.2f' % (cfg['qc_ds_high'], len(ds_sup), statistics.mean(ds_sup)),
+                        (len(ds_sup), statistics.mean(ds_sup)), xytext=(-6, 10), textcoords='offset points',
                         fontsize=7, ha='right')
         ax.set_xscale('log')
         ax.set_ylim(0, 1)
     ax.set_xlabel('calls (candidates ranked by P_artefact)')
     ax.set_ylabel('expected false discovery rate')
     _qc_style(ax)
-    ax.set_title('C. Expected FDR (lower bound)', fontsize=9.5, color=QC_INK, loc='left', weight='bold')
+    ax.set_title('C. Expected FDR (model-based)', fontsize=9.5, color=QC_INK, loc='left', weight='bold')
     # D: signature check
     ax = fig.add_axes([0.06, 0.1, 0.4, 0.3])
     bands = signature_check_bands(cfg, rows)
@@ -2847,6 +3028,12 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
         ax.set_xticklabels(['%s\nn=%d' % (b[0], b[1]) for b in bands])
         ax.set_ylim(0, 1.3)
         ax.set_yticks([0, 0.25, 0.5, 0.75, 1.0])
+        floor = cfg.get('signature_floor')
+        if floor is not None:
+            ax.axhline(floor, color='#7570b3', ls='--', lw=1.2, label='signature floor (true mutations): %g' % floor)
+        elif ok:
+            ax.axhline(ok[0][3], color='#7570b3', ls=':', lw=1,
+                       label='lowest band: upper bound of the floor (%.2f)' % ok[0][3])
         ax.legend(fontsize=7, frameon=False, loc='upper left', ncol=2)
     else:
         _qc_empty(ax, 'no signature check (--signature-check and --reference)')
@@ -2861,10 +3048,11 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
             cfg['artefact_fraction'], gain, len(phis) - 1),
         'expected true mutations among the scored candidate SNVs: %.0f of %d' % (
             m['SNV_expected_true_among_scored_candidates'], len(sel)),
-        'supported (posterior, P <= %g): %d, expected FDR %s' % (
-            cfg['posterior_supported'], m['SNV_supported_posterior'],
-            fmt(m['SNV_supported_posterior_expected_fdr'], 2)),
-        'supported (WS >= %g): expected FDR %s' % (cfg['qc_ws_high'], fmt(m['SNV_supported_ws_expected_fdr'], 2)),
+        'purity: admixture %.0f%% (log-likelihood gain over 0%%: %s)' % (
+            100 * (snv.get('purity') or 0), fmt(snv.get('purity_loglik_gain'), 3)),
+        'supported (expected FDR <= %g, P_artefact <= %s): %d, expected FDR %s' % (
+            cfg['max_fdr'], fmt(m['SNV_fdr_threshold'], 3), m['SNV_supported'], fmt(m['SNV_supported_expected_fdr'], 2)),
+        'for comparison DS >= %g: expected FDR %s' % (cfg['qc_ds_high'], fmt(m['SNV_ds_high_expected_fdr'], 2)),
         'indels: %s%s' % (ind.get('status', 'not fitted'), ', prior %.2f, mean phi %.2f' % (
             ind['prior'], ind['mean_phi']) if 'prior' in ind else ''),
     ]
@@ -2878,10 +3066,11 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
                            % (', '.join(n for n, _ in col), 's' if len(col) == 1 else '', chk['artefact'][0],
                               ', '.join('%.2f' % c for _, c in col)), 88).split('\n')
     lines += ['', '']
-    note = ('Lower bound: an artefact on (nearly) all copies of its haplotype (an early copy error, sister copies '
-            'lost) looks exactly like a true mutation, so it is counted as true. Where the signature-based share in D '
-            'exceeds the model\'s P_artefact, the difference estimates these undetectable artefacts. WS (phi = 0.5, '
-            'equal priors) is unchanged; WS_learned uses the learned phi distribution with equal priors.')
+    note = ('Model-based FDR: an artefact on (nearly) all copies of its haplotype (an early copy error, sister copies '
+            'lost) looks like a true mutation and counts as true. The signature share in D has a floor: true '
+            'mutations also fit partly as the PTA signature (about 0.17 in the PQD6 blast truth set), so only a gap '
+            'beyond the floor points to such artefacts. DS: phi = 0.5, equal priors, with the purity; DS_learned: the '
+            'learned phi distribution, equal priors.')
     fig.text(0.52, 0.4, '\n'.join(lines) + _wrap(note, 88), fontsize=8, color=QC_INK, va='top', linespacing=1.5)
     _qc_footer(fig, 'phi grid %s; pseudo-count %g per grid point. FDR = mean P_artefact of the calls. Bands with '
                     '< %d SNVs not drawn.' % (' '.join('%g' % x for x in phis), ARTEFACT_PSEUDO, QC_MIN_VARIANTS_BIN))
@@ -2968,7 +3157,7 @@ def qc_page_burden(pdf, plt, cfg, cell, b):
         if (t['P_sampled'] or t['M']) and len(lines) < 52:
             lines.append('%3d %5d %11d %11.4g %6.3f %s' % (t['c'], t['M'], t['P_sampled'], t['P_adjusted'], t['d'],
                                                          'pairs' if t['d_source'] == 'empirical' else 'model'))
-    lines += ['', 'Candidate SNVs that reach Walker only: upstream losses are not',
+    lines += ['', 'Candidate SNVs that reach Dioscuri only: upstream losses are not',
               'counted (lower bound). Artefacts that are clean on their haplotype',
               'still count at low c: compare the pooled rate at higher c.']
     fig.text(0.62, 0.86, '\n'.join(lines), family='monospace', fontsize=7.2, va='top', color=QC_INK)
@@ -2981,17 +3170,17 @@ def qc_page_burden(pdf, plt, cfg, cell, b):
 
 def write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res, burden=None):
     import tempfile
-    os.environ.setdefault('MPLCONFIGDIR', os.path.join(tempfile.gettempdir(), 'walker_mpl'))
+    os.environ.setdefault('MPLCONFIGDIR', os.path.join(tempfile.gettempdir(), 'dioscuri_mpl'))
     import matplotlib
     matplotlib.use('Agg')
     matplotlib.rcParams['pdf.fonttype'] = 42
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 
-    with PdfPages(cfg['output'] + '.walker.qc.pdf') as pdf:
+    with PdfPages(cfg['output'] + '.dioscuri.qc.pdf') as pdf:
         for cell in cfg['cells']:
             rows = [r for _, _, r in qc_rows[cell]]
-            scored = [r for r in rows if r['WS'] is not None]
+            scored = [r for r in rows if r['DS'] is not None]
             m = metrics[cell]
             eps = eps_res[cell]
             ps = profile_summary(cfg, rows) if cfg['reference'] else None
@@ -3024,37 +3213,38 @@ def main(argv=None):
     if args.sample:
         for s in args.sample:
             if s not in vcf_samples:
-                sys.exit('walker: sample %s is not in %s' % (s, args.somatic))
+                sys.exit('dioscuri: sample %s is not in %s' % (s, args.somatic))
             if s not in sm:
-                sys.exit('walker: no BAM with SM %s' % s)
+                sys.exit('dioscuri: no BAM with SM %s' % s)
         cells = list(args.sample)
     else:
         cells = [s for s in vcf_samples if s in sm]
     if not cells:
-        sys.exit('walker: no somatic VCF sample has a BAM (SM tags: %s)' % ', '.join(sm))
+        sys.exit('dioscuri: no somatic VCF sample has a BAM (SM tags: %s)' % ', '.join(sm))
     for cell in cells:
         gs = args.ghet_sample or cell
         if gs not in germline.header.samples:
-            sys.exit('walker: sample %s is not in the germline VCF %s' % (gs, args.germline))
+            sys.exit('dioscuri: sample %s is not in the germline VCF %s' % (gs, args.germline))
     if args.reference and not os.path.exists(args.reference):
-        sys.exit('walker: reference FASTA %s not found' % args.reference)
+        sys.exit('dioscuri: reference FASTA %s not found' % args.reference)
     signatures = []
     if args.signatures:
         if not os.path.exists(args.signatures):
-            sys.exit('walker: signatures file %s not found' % args.signatures)
+            sys.exit('dioscuri: signatures file %s not found' % args.signatures)
         signatures = load_signatures(args.signatures, args.signatures_exclude)
+    cnv = load_cnv_table(args.cnv_table, cells) if args.cnv_table else {}
     signature_check = None
     if args.signature_check:
         names = [x.strip() for x in args.signature_check.split(',')]
         allsig = dict(load_signatures(args.signatures, []))
         for n in names:
             if n not in allsig:
-                sys.exit('walker: --signature-check: no column %s in %s' % (n, args.signatures))
+                sys.exit('dioscuri: --signature-check: no column %s in %s' % (n, args.signatures))
         signature_check = {'artefact': (names[0], allsig[names[0]]),
                            'true': [(n, allsig[n]) for n in names[1:]]}
     for path in args.phased_vcf or []:
         if not os.path.exists(path):
-            sys.exit('walker: phased VCF %s not found' % path)
+            sys.exit('dioscuri: phased VCF %s not found' % path)
 
     bam_contigs = set()
     with pysam.AlignmentFile(sm[cells[0]][0], 'rb') as bam:
@@ -3062,14 +3252,14 @@ def main(argv=None):
     som_contigs = contig_order(args.somatic, somatic.header)
     missing = [c for c in som_contigs if c not in bam_contigs]
     if missing:
-        sys.stderr.write('walker: warning: somatic contigs not in the BAM (check chromosome naming): %s\n'
+        sys.stderr.write('dioscuri: warning: somatic contigs not in the BAM (check chromosome naming): %s\n'
                          % ', '.join(missing[:10]))
     lengths = {c: somatic.header.contigs[c].length for c in somatic.header.contigs}
     for c in germline.header.contigs:
         lengths.setdefault(c, germline.header.contigs[c].length)
 
     cfg = {
-        'argv': ['walker.py'] + (argv if argv is not None else sys.argv[1:]),
+        'argv': ['dioscuri.py'] + (argv if argv is not None else sys.argv[1:]),
         'germline': os.path.abspath(args.germline), 'somatic': os.path.abspath(args.somatic),
         'output': args.output, 'formats': args.format, 'threads': args.threads, 'cells': cells,
         'cell_bams': {c: sm[c] for c in cells}, 'ghet_sample': args.ghet_sample,
@@ -3084,10 +3274,12 @@ def main(argv=None):
         'epsilon_max_pair_discordance': args.epsilon_max_pair_discordance,
         'noise_model': args.noise_model, 'no_ghet_qc': args.no_ghet_qc, 'ghet_qc_min_pairs': args.ghet_qc_min_pairs,
         'ghet_qc_pair_discordance': args.ghet_qc_pair_discordance, 'ghet_qc_bad_share': args.ghet_qc_bad_share,
-        'qc_ws_low': args.qc_ws_low, 'qc_ws_high': args.qc_ws_high,
+        'qc_ds_low': args.qc_ds_low, 'qc_ds_high': args.qc_ds_high,
         'artefact_model': not args.no_artefact_model and not args.legacy_scoring and not args.no_ghet_pooling,
         'artefact_model_min_candidates': args.artefact_model_min_candidates,
-        'posterior_supported': args.posterior_supported, 'signature_check': signature_check,
+        'max_fdr': args.max_fdr, 'max_call_p': args.max_call_p, 'signature_check': signature_check,
+        'purity': None if args.purity == 'auto' else args.purity, 'cnv': cnv, 'cnv_table': args.cnv_table,
+        'signature_floor': args.signature_floor,
         'reference': os.path.abspath(args.reference) if args.reference else None,
         'profile_min_fragments': args.profile_min_fragments, 'profile_min_variants': args.profile_min_variants,
         'burden_block_size': args.burden_block_size, 'burden_blocks': args.burden_blocks,
@@ -3109,7 +3301,7 @@ def main(argv=None):
     cfg['ghet_flags'] = {cell: eps_res[cell]['noise']['flags'] for cell in cells}
     for cell in cells:
         e, nz = eps_res[cell], eps_res[cell]['noise']
-        sys.stderr.write('walker: %s noise model: %s; epsilon %s%s; %d gHets failed QC; single pooled epsilon %s '
+        sys.stderr.write('dioscuri: %s noise model: %s; epsilon %s%s; %d gHets failed QC; single pooled epsilon %s '
                          '(%d usable gHet pairs)\n'
                          % (cell, nz['status'], fmt(nz['eps'], 4),
                             ', noisy loci discordant at %s, share %s-%s' % (
@@ -3122,7 +3314,7 @@ def main(argv=None):
     qc_rows, total = write_outputs(cfg, som_bins, eps_res, pair_rows)
     for cell in cells:
         for kind, am in sorted((eps_res[cell].get('artefact') or {}).items()):
-            sys.stderr.write('walker: %s artefact model (%s): %s%s\n' % (
+            sys.stderr.write('dioscuri: %s artefact model (%s): %s%s\n' % (
                 cell, kind, am['status'], '; %d candidates, prior %s, mean phi %s' % (
                     am['n_fit'], fmt(am['prior'], 3), fmt(am['mean_phi'], 3)) if 'prior' in am else ''))
     metrics = collections.OrderedDict((cell, qc_metrics(cfg, cell, qc_rows[cell], eps_res[cell])) for cell in cells)
@@ -3166,13 +3358,13 @@ def main(argv=None):
             m['burden_snvs_posterior'] = b['burden_posterior']
             m['burden_snvs_posterior_low'] = b['burden_posterior_low']
             m['burden_snvs_posterior_high'] = b['burden_posterior_high']
-            sys.stderr.write('walker: %s burden (autosomal SNVs per diploid genome): pooled c>=%d %s (95%% %s-%s), '
+            sys.stderr.write('dioscuri: %s burden (autosomal SNVs per diploid genome): pooled c>=%d %s (95%% %s-%s), '
                              'p = 0.5 fit %s; free-p fit %s (diagnostic%s); posterior-weighted %s\n'
                              % (cell, args.burden_min_c, fmt(b['burden_pooled'], 4), fmt(b['burden_pooled_low'], 4),
                                 fmt(b['burden_pooled_high'], 4), fmt(b['burden_fit05'], 4), fmt(b['burden_fit'], 4),
                                 ': ' + b['fit_warning'] if b['fit_warning'] else '', fmt(b['burden_posterior'], 4)))
         if 'txt' in args.format:
-            with open(args.output + '.walker.burden.txt', 'w', encoding='utf-8') as out:
+            with open(args.output + '.dioscuri.burden.txt', 'w', encoding='utf-8') as out:
                 out.write('sample\tc\tM\tP_sampled\tP_adjusted\td\td_source\trate\trate_low\trate_high\t'
                           'M_posterior\n')
                 for cell in cells:
@@ -3183,7 +3375,7 @@ def main(argv=None):
     write_qc_tsv(cfg, metrics)
     if 'pdf' in args.format:
         write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res, burden)
-    sys.stderr.write('walker: %d records written\n' % total)
+    sys.stderr.write('dioscuri: %d records written\n' % total)
     return 0
 
 

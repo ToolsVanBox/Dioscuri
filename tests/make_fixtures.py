@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Synthetic test data for Walker: one contig, one cell (CELL) and a normal (NORMAL, no BAM).
+Synthetic test data for Dioscuri: one contig, one cell (CELL) and a normal (NORMAL, no BAM).
 
 Writes into <outdir>: ref.fa, cell.bam(.bai), germline.vcf.gz(.tbi), somatic.vcf.gz(.tbi), phased.vcf.gz(.tbi)
 (CELL's haplotypes; wrong phase for pairs 0-9), expected.json.

@@ -1,9 +1,13 @@
-# Walker 3.0.0 - summary of changes and rationale
+# Dioscuri 1.0.0 (developed as Walker 3.0.0) - summary of changes and rationale
+
+> **Names.** This report was written while the tool was developed as Walker 3.0.0. Sections 1-6c keep the names of that
+> time (`walker.py`, score `WS`, FORMAT `WS*`, `<prefix>.walker.*`); in Dioscuri 1.0.0 they are `dioscuri.py`, `DS`,
+> `DS*` and `<prefix>.dioscuri.*` (section 6d). The bug and method tables are maintained in `docs/CHANGES.md`.
 
 Date: 2026-11-20 (updated after the comparison with LiRA's code; section 6b added 2026-11-30 after the first real-data
 test; section 6c and bug 7 added 2026-12-01). Code: `ToolsVanBox/Walker`, local branch `dev/walker-3.0.0` (from `main` = v2.2.0); PTATO integration:
 `ToolsVanBox/PTATO_2`, local branch `dev/ptato-2.0-takeover`. Neither branch is pushed yet; the image `walker:3.0.0` is
-not built yet. Companion: `docs/Walker_3.0.0_WS_table.pdf` (WS for a given read support / contradiction).
+not built yet. Companion: `docs/method/Dioscuri_1.0.0_DS_table.pdf` (DS for a given read support / contradiction).
 
 ## 1. Summary
 
@@ -102,7 +106,7 @@ contradicted SNV also needs >= 3 informative fragments.
 ## 6b. Update 2026-11-30: noise model, gHet QC, orientation fix, burden headline, QC report
 
 Prompted by the first real-data test (PQD6GTDBBAE9, 15x; `~/PTATO/walker_side_by_side/`; communication PDF
-`docs/Walker_3.0.0_noise_model.pdf`, script `docs/make_noise_model_report.py`).
+`docs/method/Dioscuri_1.0.0_noise_model.pdf`, script `docs/scripts/make_noise_model_report.py`).
 
 - **The single per-cell ε was wrong in shape.** gHet-pair discordance rose with depth (~1% at 4-6 fragments, 8.7% at
   30+) and with distance; the pooled ε (0.0445) was dominated by deep pairs and by a few gHets out of step with their
@@ -177,7 +181,25 @@ likely to be an artefact as a true mutation. On the test cell neither held (sign
 - **Signature numbers in the earlier PDFs** were recomputed on 2026-12-01 with the dataset set (they used COSMIC
   SBS1/5/9): 2.2.0 "true" set 0.78 artefact-like (was 0.86), 3.0.0 WS 10-20: 0.81 (0.83), WS >= 20: 0.46 (0.37),
   supported: 0.74-0.77 (0.78). Conclusions unchanged.
-- Communication PDF: `docs/Walker_3.0.0_artefact_model.pdf` (script `docs/make_artefact_model_report.py`).
+- Communication PDF: `docs/method/Dioscuri_1.0.0_artefact_model.pdf` (script `docs/scripts/make_artefact_model_report.py`).
+
+## 6d. Update 2026-12-01: renamed Dioscuri 1.0.0; admixture, per-cell classes, copy-number table
+
+After the 8-cell test (PQD6: 4 diagnosis B cells, 4 chemo-relapse blasts; `~/PTATO/walker_side_by_side/`):
+- **Renamed** Dioscuri 1.0.0 (see CHANGELOG). A corrected Walker 2.x (bug fixes and the haplotype-specific test only,
+  same outputs as 2.2.0) is kept as Walker 3.0.0, for re-running old PTATO.
+- **Admixture**: in one blast (PQD6GTDBBA89) 27% of the shared, clonal (true) mutations showed REF on the mutated
+  haplotype (others 4-5%), on every chromosome, with slightly lower VAF: DNA from a cell without the mutations. The
+  learned model had absorbed it as artefacts at φ = 0.9 (weight 0.35) and supported almost nothing. Dioscuri now
+  estimates the purity per cell and caps φ at 0.8: offline on the run's counts c = 0.03 for that blast (0-0.02 for the
+  others), prior 0.62 -> 0.49, true mutations contradicted 12% -> 6%.
+- **Classes per cell by expected FDR <= 0.1** (P_artefact <= 0.5 per call): offline, 87-99% of the shared blast
+  mutations supported in the three pure blasts (59% in the admixed one), 5-25 supported SNVs per B cell; contradicted
+  (DS < 1) 1-3% of true mutations. A fixed DS threshold was not portable (DS >= 10: expected FDR 0.03-0.05 in blasts,
+  0.29-0.45 in B cells).
+- **Copy-number table** (optional), **signature floor**: the PQD6 truth set fits as 0.16-0.18 PTA_f_proposed, so
+  signature-based artefact shares carry a floor of ~0.17.
+- Final numbers after the re-run of the 8 cells with Dioscuri 1.0.0.
 
 ## 6a. Comparison with LiRA's code (`parklab/LiRA`)
 

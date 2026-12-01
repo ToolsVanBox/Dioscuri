@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-The learned PTA artefact model of Walker 3.0.0 (2026-12-01): why it is needed, what it does, how it compares with
+The learned PTA artefact model of Dioscuri 1.0.0 (2026-12-01): why it is needed, what it does, how it compares with
 mutational signatures, and what it changes for the burden. One PDF from a finished Walker run.
 
-    python3 docs/make_artefact_model_report.py [--run DIR] [--cell CELL] [--out PDF]
+    python3 docs/scripts/make_artefact_model_report.py [--run DIR] [--cell CELL] [--out PDF]
 
-Needs matplotlib, numpy, scipy (signature bootstrap); imports walker.py and make_noise_model_report.py (re-scoring of
-run D with the noise model, as in Walker_3.0.0_noise_model.pdf; the run was made before the artefact model existed,
+Needs matplotlib, numpy, scipy (signature bootstrap); imports dioscuri.py and make_noise_model_report.py (re-scoring of
+run D with the noise model, as in Dioscuri_1.0.0_noise_model.pdf; the run was made before the artefact model existed,
 so candidates are re-scored from the counts in its txt - exact for single-block candidates, ~1% approximated).
 """
 import argparse
@@ -15,10 +15,12 @@ import math
 import os
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
+HERE = os.path.dirname(os.path.abspath(__file__))     # docs/scripts
+DOCS = os.path.dirname(HERE)                          # docs
+ROOT = os.path.dirname(DOCS)                          # the repo (dioscuri.py)
+sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
-os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('TMPDIR', '/tmp'), 'walker_mpl'))
+os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('TMPDIR', '/tmp'), 'dioscuri_mpl'))
 
 import numpy as np  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
@@ -26,16 +28,16 @@ from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 from matplotlib.patches import FancyBboxPatch, Rectangle  # noqa: E402
 from scipy.optimize import nnls  # noqa: E402
 
-import walker  # noqa: E402
+import dioscuri  # noqa: E402
 import make_noise_model_report as mnr  # noqa: E402
 import make_walker_2x_impact as imp  # noqa: E402
-from make_walker_diagrams import INK, INK2, GRID, MUT_FILL, MUT_EDGE, title, footer, canvas, base  # noqa: E402
+from make_dioscuri_diagrams import INK, INK2, GRID, MUT_FILL, MUT_EDGE, title, footer, canvas, base  # noqa: E402
 
 DEFAULT_BASE = os.path.expanduser('~/PTATO/walker_side_by_side')
 CLS_COL = mnr.CLS_COL
 MODEL, SIGC, WSC = '#1b9e77', '#7570b3', '#7f7f7f'
 TRUE_SET = ('SBS1', 'SBSblood', 'SBS17a', 'SBS17b', 'SBS18', 'SBS37', 'SBS86', 'SBS87')
-BANDS = walker.POSTERIOR_BANDS
+BANDS = dioscuri.POSTERIOR_BANDS
 
 
 def style(ax, grid='y'):
@@ -52,17 +54,17 @@ def prepare(run, cell):
            'epsilon_min_pairs': 100, 'epsilon_max_pair_discordance': 0.3, 'epsilon_fixed': 0.001,
            'noise_model': 'mixture', 'no_ghet_qc': False, 'ghet_qc_min_pairs': 3, 'ghet_qc_pair_discordance': 0.05,
            'ghet_qc_bad_share': 0.5, 'artefact_fraction': 0.5, 'artefact_model_min_candidates': 50,
-           'posterior_supported': 0.1, 'qc_ws_low': 1.0, 'qc_ws_high': 10.0, 'burden_min_c': 5, 'burden_max_c': 30}
+           'max_fdr': 0.1, 'max_call_p': 0.5, 'purity': None, 'cnv': {}, 'qc_ds_low': 1.0, 'qc_ds_high': 10.0, 'burden_min_c': 5, 'burden_max_c': 30}
     pairs = mnr.load_pairs(os.path.join(run, cell + '.walker.pairs.txt'))
-    eps_res = walker.estimate_epsilon(pairs, cfg)
-    nz = walker.estimate_noise(pairs, cfg, eps_res)
+    eps_res = dioscuri.estimate_epsilon(pairs, cfg)
+    nz = dioscuri.estimate_noise(pairs, cfg, eps_res)
     rows = mnr.rescore(mnr.load_txt(os.path.join(run, cell + '.walker.txt')), nz)
     qrows = []
     for r in rows:
         r['block_counts'] = [tuple(r['counts']) + (r['noise_w'],)] if r.get('counts') else []
         qrows.append((r['chrom'], r['pos'], r))
-    models = walker.estimate_artefact_model(cfg, qrows, nz)
-    walker.apply_artefact_model(qrows, nz, models)
+    models = dioscuri.estimate_artefact_model(cfg, qrows, nz)
+    dioscuri.apply_artefact_model(qrows, nz, models, cfg)
     burden = None
     bpath = os.path.join(run, cell + '.walker.burden.txt')
     qc_old = mnr.load_qc(os.path.join(run, cell + '.walker.qc.tsv'))
@@ -74,7 +76,7 @@ def prepare(run, cell):
                 c = line.split('\t')
                 power[int(c[1])] = int(c[3])
         info = (int(qc_old['burden_blocks']), int(qc_old['burden_sampled_bp']), int(qc_old['burden_autosomal_bp']))
-        burden = walker.estimate_burden(cfg, cell, qrows, power, info, nz, pairs, models)
+        burden = dioscuri.estimate_burden(cfg, cell, qrows, power, info, nz, pairs, models)
     return cfg, nz, rows, models, burden
 
 
@@ -84,8 +86,8 @@ def snv_candidates(rows):
 
 class SigFit:
     def __init__(self, path):
-        self.sigs = dict(walker.load_signatures(path, []))
-        self.idx = {c: i for i, c in enumerate(walker.SBS96)}
+        self.sigs = dict(dioscuri.load_signatures(path, []))
+        self.idx = {c: i for i, c in enumerate(dioscuri.SBS96)}
 
     def share(self, rows, art, trues, n_boot=300, seed=1):
         """NNLS artefact share (artefact weight / all weights) with a 90% bootstrap interval, and the true weights."""
@@ -108,8 +110,8 @@ class SigFit:
 # ------------------------------------------------------------------------------------------------------- pages
 def page_why(pdf, cell, sc, sf):
     fig = plt.figure(figsize=(16.5, 10.2))
-    title(fig, 'Why WS alone is not enough: two fixed assumptions',
-          'WS compares "true mutation" with "artefact on half of its haplotype\'s copies" and treats both as equally '
+    title(fig, 'Why DS alone is not enough: two fixed assumptions',
+          'DS compares "true mutation" with "artefact on half of its haplotype\'s copies" and treats both as equally '
           'likely. In PTA neither holds: when a copy error happens decides how many copies carry it.')
     ax = canvas(fig, [0.03, 0.36, 0.94, 0.52], xlim=(0, 200), ylim=(0, 100))
     scen = [('True mutation', 'in the cell before amplification:\nevery copy of the haplotype', 'all'),
@@ -148,15 +150,15 @@ def page_why(pdf, cell, sc, sf):
         for j, a in enumerate(pat):
             base(ax, x0 + 6 + j * 4.6, 40, 'T' if a == 'A' else 'C', a == 'A', h=4.2, w=3.2)
         ax.text(x0 + 4, 34, 'fragments of this haplotype\n(T = ALT, C = REF)', fontsize=8, color=INK2, va='top')
-    ax.text(4, 22, 'WS assumes φ = 0.5 for every artefact and a 50:50 prior. An artefact at φ = 0.6-0.7 shows fewer '
-                   'REF fragments than WS expects and can reach "supported" with a handful of clean fragments;\n'
+    ax.text(4, 22, 'DS assumes φ = 0.5 for every artefact and a 50:50 prior. An artefact at φ = 0.6-0.7 shows fewer '
+                   'REF fragments than DS expects and can reach "supported" with a handful of clean fragments;\n'
                    'one at φ ≈ 1 cannot be told apart from a true mutation by any read-linkage method. And in a PTA cell '
                    'most candidates are artefacts, so equal priors overstate the support.',
             fontsize=10, color=INK, va='top', linespacing=1.5)
     # evidence from the cell
     ax2 = fig.add_axes([0.06, 0.08, 0.36, 0.22])
-    groups = [('WS < 1', [r for r in sc if r['WS'] < 1]), ('WS 1-10', [r for r in sc if 1 <= r['WS'] < 10]),
-              ('WS 10-20', [r for r in sc if 10 <= r['WS'] < 20]), ('WS >= 20', [r for r in sc if r['WS'] >= 20])]
+    groups = [('DS < 1', [r for r in sc if r['DS'] < 1]), ('DS 1-10', [r for r in sc if 1 <= r['DS'] < 10]),
+              ('DS 10-20', [r for r in sc if 10 <= r['DS'] < 20]), ('DS >= 20', [r for r in sc if r['DS'] >= 20])]
     xs, vals = [], []
     for i, (lab, sel) in enumerate(groups):
         s = sf.share(sel, 'PTA_f_proposed', TRUE_SET)
@@ -171,9 +173,9 @@ def page_why(pdf, cell, sc, sf):
     ax2.set_ylim(0, 1.12)
     ax2.set_ylabel('artefact share\n(signature fit)', fontsize=9.5)
     style(ax2)
-    panel_title(ax2, 'Signature fit by WS band (%s)' % cell)
+    panel_title(ax2, 'Signature fit by DS band (%s)' % cell)
     fig.text(0.48, 0.28,
-             'In this cell even the WS >= 10 candidates look largely artefact-like by their mutational profile\n'
+             'In this cell even the DS >= 10 candidates look largely artefact-like by their mutational profile\n'
              '(non-negative fit of PTA_f_proposed plus the signatures expected for true mutations in this dataset:\n'
              '%s; bars: 90%% bootstrap intervals).\n\n'
              'The learned artefact model (next pages) replaces the two fixed assumptions by estimates from the cell\n'
@@ -197,7 +199,7 @@ def page_model(pdf, cell, nz, models, cfg):
     if 'weights' in ind and ind.get('source') == 'indel':
         ax.bar([p + 0.02 for p in phis], ind['weights'], width=0.04, color='#d95f02',
                label='indels (%d)' % ind['n_fit'])
-    ax.axvline(0.5, color=INK2, ls='--', lw=1, label='φ assumed by WS')
+    ax.axvline(0.5, color=INK2, ls='--', lw=1, label='φ assumed by DS')
     ax.set_xlim(0, 1)
     ax.set_xlabel('artefact fraction φ', fontsize=9.5)
     ax.set_ylabel('share of the artefacts', fontsize=9.5)
@@ -211,13 +213,13 @@ def page_model(pdf, cell, nz, models, cfg):
     fixed = {'prior': 0.5, 'weights': [1.0], 'phis': (0.5,)}
     learned_eq = dict(snv, prior=0.5)
     for r_, ls in ((0, '-'), (1, '--')):
-        for model, colr, lab in ((fixed, WSC, 'WS: φ = 0.5, prior 0.5'),
-                                 (learned_eq, SIGC, 'learned φ, prior 0.5 (WS_learned)'),
+        for model, colr, lab in ((fixed, WSC, 'DS: φ = 0.5, prior 0.5'),
+                                 (learned_eq, SIGC, 'learned φ, prior 0.5 (DS_learned)'),
                                  (snv, MODEL, 'learned φ and prior (P_artefact)')):
-            ys = [walker.artefact_posterior(walker.candidate_logliks([(a, r_, 0, 0, w_)], nz, model['phis']),
+            ys = [dioscuri.artefact_posterior(dioscuri.candidate_logliks([(a, r_, 0, 0, w_)], nz, model['phis']),
                                             model)[0] for a in ns]
             ax.plot(ns, ys, color=colr, lw=2.2 if r_ == 0 else 1.4, ls=ls, label=lab if r_ == 0 else None)
-    ax.axhline(cfg['posterior_supported'], color=INK2, ls=':', lw=1)
+    ax.axhline(cfg['max_fdr'], color=INK2, ls=':', lw=1)
     ax.set_yscale('log')
     ax.set_ylim(1e-4, 1.1)
     ax.set_xlim(1, 20)
@@ -237,11 +239,11 @@ def page_model(pdf, cell, nz, models, cfg):
     style(ax)
     panel_title(ax, 'C. Fit to the candidates')
     fig.text(0.06, 0.38,
-             'Model (per haplotype block, the same likelihoods as WS: orientations with ALT, other haplotype under the '
+             'Model (per haplotype block, the same likelihoods as DS: orientations with ALT, other haplotype under the '
              'noise model; several blocks multiply):\n'
              '    P(data) = (1 - π) · P(data | true)  +  π · Σ_k  w_k · P(data | artefact, φ_k),      φ_k = 0.1, 0.2, '
              '..., 0.9\n'
-             '    P_artefact = π Σ_k w_k P(data | φ_k) / P(data)            WS_learned = -10 log10 of the same with π = 0.5'
+             '    P_artefact = π Σ_k w_k P(data | φ_k) / P(data)            DS_learned = -10 log10 of the same with π = 0.5'
              '\n\n'
              'Fitted for %s: artefact prior π = %.2f; φ mostly 0.5-0.6 (weights %.2f / %.2f), tail to 0.7-0.9 '
              '(%.2f); mean φ %.2f.\n'
@@ -255,7 +257,7 @@ def page_model(pdf, cell, nz, models, cfg):
                 sum(snv['weights'][6:]), snv['mean_phi'], ind.get('prior', float('nan')),
                 ind.get('mean_phi', float('nan')), snv['loglik'] - snv['loglik_phi05']),
              fontsize=10, color=INK, va='top', linespacing=1.55)
-    footer(fig, 'EM: walker.fit_artefact_model; pseudo-count 0.5 per φ grid point. B: a shallow clean locus '
+    footer(fig, 'EM: dioscuri.fit_artefact_model; pseudo-count 0.5 per φ grid point. B: a shallow clean locus '
                 '(w = 0.02), other haplotype without fragments; dotted line = --posterior-supported (0.1).')
     pdf.savefig(fig)
     plt.close(fig)
@@ -265,48 +267,48 @@ def page_candidates(pdf, cell, nz, sc, models, cfg):
     snv = models['SNV']
     fig = plt.figure(figsize=(16.5, 10.2))
     title(fig, 'What changes for the candidates',
-          'P_artefact against WS for the scored candidate SNVs of %s, the posterior by WS class, and the expected '
+          'P_artefact against DS for the scored candidate SNVs of %s, the posterior by DS class, and the expected '
           'false discovery rate of a call set.' % cell)
     ax = fig.add_axes([0.06, 0.47, 0.27, 0.36])
     for has_ref, colr, lab in ((False, MODEL, 'no REF on the mutated haplotype'),
                                (True, '#d95f02', '>= 1 REF there')):
-        sel = [r for r in sc if (walker.mutated_haplotype(*r['counts'])[0][1] > 0) == has_ref]
-        ax.scatter([imp.lws(r['WS']) for r in sel], [r['P_artefact'] for r in sel], s=10, color=colr, alpha=0.6,
+        sel = [r for r in sc if (dioscuri.mutated_haplotype(*r['counts'])[0][1] > 0) == has_ref]
+        ax.scatter([imp.lws(r['DS']) for r in sel], [r['P_artefact'] for r in sel], s=10, color=colr, alpha=0.6,
                    lw=0, label=lab)
     ax.set_yscale('log')
     ax.set_ylim(5e-3, 1.2)
     imp.ws_ticks(ax, 2.0, axis='x')
     ax.axvline(imp.lws(10), color=INK2, ls=':', lw=1)
-    ax.axhline(cfg['posterior_supported'], color=INK2, ls=':', lw=1)
-    ax.set_xlabel('WS', fontsize=9.5)
+    ax.axhline(cfg['max_fdr'], color=INK2, ls=':', lw=1)
+    ax.set_xlabel('DS', fontsize=9.5)
     ax.set_ylabel('P_artefact', fontsize=9.5)
     ax.legend(fontsize=8, frameon=False, loc='lower left')
     style(ax, None)
-    panel_title(ax, 'A. P_artefact vs WS')
+    panel_title(ax, 'A. P_artefact vs DS')
     ax = fig.add_axes([0.40, 0.47, 0.25, 0.36])
     hb = [i / 20 for i in range(21)]
     classes = ('contradicted', 'intermediate', 'supported')
-    ax.hist([[r['P_artefact'] for r in sc if mnr.ws_class(r['WS']) == c] for c in classes], bins=hb, stacked=True,
-            color=[CLS_COL[c] for c in classes], label=['WS ' + c for c in classes])
+    ax.hist([[r['P_artefact'] for r in sc if mnr.ds_class(r['DS']) == c] for c in classes], bins=hb, stacked=True,
+            color=[CLS_COL[c] for c in classes], label=['DS ' + c for c in classes])
     ax.set_yscale('log')
     ax.set_xlabel('P_artefact', fontsize=9.5)
     ax.set_ylabel('candidate SNVs', fontsize=9.5)
     ax.legend(fontsize=8, frameon=False, loc='upper center')
     style(ax)
-    panel_title(ax, 'B. Posterior by WS class')
+    panel_title(ax, 'B. Posterior by DS class')
     ax = fig.add_axes([0.72, 0.47, 0.25, 0.36])
     post = sorted(r['P_artefact'] for r in sc)
     cum = np.cumsum(post) / np.arange(1, len(post) + 1)
     ax.plot(np.arange(1, len(post) + 1), cum, color=MODEL, lw=2.2, label='ranked by P_artefact')
-    ws_rank = [r['P_artefact'] for r in sorted(sc, key=lambda r: -r['WS'])]
-    cum_ws = np.cumsum(ws_rank) / np.arange(1, len(ws_rank) + 1)
-    n_sup = sum(1 for x in post if x <= cfg['posterior_supported'])
-    n_ws = sum(1 for r in sc if r['WS'] >= 10)
+    ds_rank = [r['P_artefact'] for r in sorted(sc, key=lambda r: -r['DS'])]
+    cum_ws = np.cumsum(ds_rank) / np.arange(1, len(ds_rank) + 1)
+    n_sup = sum(1 for r in sc if r.get('class') == 'supported')
+    n_ws = sum(1 for r in sc if r['DS'] >= 10)
     ax.plot([n_sup], [cum[n_sup - 1]], 'o', color=INK, ms=5)
     ax.annotate('P_artefact <= 0.1: %d, FDR %.2f' % (n_sup, cum[n_sup - 1]), (n_sup, cum[n_sup - 1]),
                 xytext=(6, 8), textcoords='offset points', fontsize=8)
     ax.plot([n_ws], [cum_ws[n_ws - 1]], 's', color=CLS_COL['supported'], ms=6)
-    ax.annotate('WS >= 10: %d, FDR %.2f' % (n_ws, cum_ws[n_ws - 1]), (n_ws, cum_ws[n_ws - 1]), xytext=(-6, 12),
+    ax.annotate('DS >= 10: %d, FDR %.2f' % (n_ws, cum_ws[n_ws - 1]), (n_ws, cum_ws[n_ws - 1]), xytext=(-6, 12),
                 textcoords='offset points', fontsize=8, ha='right')
     ax.set_xscale('log')
     ax.set_ylim(0, 1)
@@ -317,24 +319,24 @@ def page_candidates(pdf, cell, nz, sc, models, cfg):
     # table of examples
     rows_t = [(3, 0), (5, 0), (8, 0), (12, 0), (20, 0), (6, 1), (10, 1), (15, 2), (6, 6)]
     fixed = {'prior': 0.5, 'weights': [1.0], 'phis': (0.5,)}
-    lines = ['%-26s %8s %11s %11s' % ('mutated haplotype', 'WS', 'WS_learned', 'P_artefact')]
+    lines = ['%-26s %8s %11s %11s' % ('mutated haplotype', 'DS', 'DS_learned', 'P_artefact')]
     ex = {}
     for a, r_ in rows_t:
-        ll = walker.candidate_logliks([(a, r_, 0, 0, 0.02)], nz, snv['phis'])
-        ws = -10 * math.log10(walker.artefact_posterior(walker.candidate_logliks([(a, r_, 0, 0, 0.02)], nz, (0.5,)),
+        ll = dioscuri.candidate_logliks([(a, r_, 0, 0, 0.02)], nz, snv['phis'])
+        ws = -10 * math.log10(dioscuri.artefact_posterior(dioscuri.candidate_logliks([(a, r_, 0, 0, 0.02)], nz, (0.5,)),
                                                           fixed)[0])
-        p, wsl = walker.artefact_posterior(ll, snv)
+        p, wsl = dioscuri.artefact_posterior(ll, snv)
         lines.append('%-26s %8.1f %11.1f %11.3f' % ('%d ALT, %d REF' % (a, r_), ws, wsl, p))
         ex[(a, r_)] = (ws, p)
     fig.text(0.06, 0.37, '\n'.join(lines), family='monospace', fontsize=9.5, color=INK, va='top', linespacing=1.4)
     fig.text(0.42, 0.37,
              'How to read this\n\n'
-             '- WS is unchanged. P_artefact adds what WS leaves out: how artefacts in this cell actually look (φ)\n'
+             '- DS is unchanged. P_artefact adds what DS leaves out: how artefacts in this cell actually look (φ)\n'
              '  and how common they are (prior %.1f). Clean evidence must now be stronger: 5 clean fragments give\n'
-             '  WS %.0f but P_artefact %.2f; about 12 are needed for P_artefact < 0.05.\n'
+             '  DS %.0f but P_artefact %.2f; about 12 are needed for P_artefact < 0.05.\n'
              '- One REF fragment on the mutated haplotype still counts heavily (clean loci: ε ≈ %.3f).\n'
-             '- WS and P_artefact order the candidates almost identically (both follow the same counts; A); what\n'
-             '  changes is the scale: WS >= 10 means an expected FDR of %.2f, not "supported" (C).\n'
+             '- DS and P_artefact order the candidates almost identically (both follow the same counts; A); what\n'
+             '  changes is the scale: DS >= 10 means an expected FDR of %.2f, not "supported" (C).\n'
              '- In this 15x cell only %d SNVs reach P_artefact <= 0.1: honest support from linked reads is sparse.\n'
              '  The value of the model is less in "more calls" than in knowing how reliable the calls are, and in\n'
              '  giving PTATO\'s classifier cleaner labels.' % (snv['prior'], ex[(5, 0)][0], ex[(5, 0)][1], nz['eps'],
@@ -380,9 +382,9 @@ def page_signatures(pdf, cell, sc, sf):
             ('dataset set\nwith SBS30', 'PTA_f_proposed', TRUE_SET + ('SBS30',)),
             ('no SBS30,\nPTA_middelkamp', 'PTA_middelkamp', TRUE_SET)]
     low = [r for r in sc if r['P_artefact'] < 0.2]
-    wsup = [r for r in sc if r['WS'] >= 10]
+    wsup = [r for r in sc if r['DS'] >= 10]
     for j, (sel, lab, colr) in enumerate(((low, 'P_artefact < 0.2 (model %.2f)' % np.mean(
-            [r['P_artefact'] for r in low]), '#1b9e77'), (wsup, 'WS >= 10 (model %.2f)' % np.mean(
+            [r['P_artefact'] for r in low]), '#1b9e77'), (wsup, 'DS >= 10 (model %.2f)' % np.mean(
             [r['P_artefact'] for r in wsup]), '#9e9e9e'))):
         for i, (_, art, trues) in enumerate(sets):
             s = sf.share(sel, art, trues)
@@ -401,7 +403,7 @@ def page_signatures(pdf, cell, sc, sf):
     ax = fig.add_axes([0.1, 0.09, 0.27, 0.26])
     names = [n for n in ('SBS1', 'SBSblood', 'SBS17a', 'SBS17b', 'SBS18', 'SBS30', 'SBS37', 'SBS86', 'SBS87',
                          'PTA_middelkamp')]
-    cs = [walker.cosine(sf.sigs['PTA_f_proposed'], sf.sigs[n]) for n in names]
+    cs = [dioscuri.cosine(sf.sigs['PTA_f_proposed'], sf.sigs[n]) for n in names]
     ax.barh(range(len(names)), cs, color=['#c0392b' if c > 0.8 and n != 'PTA_middelkamp' else '#9e9e9e'
                                           for n, c in zip(names, cs)])
     ax.set_yticks(range(len(names)))
@@ -418,7 +420,7 @@ def page_signatures(pdf, cell, sc, sf):
              'What this shows\n\n'
              '- Direction: the signature-based artefact share falls with P_artefact (A), so the model points the right '
              'way; the stricter\n'
-             '  set P_artefact < 0.2 is less artefact-like than the WS >= 10 set (B).\n'
+             '  set P_artefact < 0.2 is less artefact-like than the DS >= 10 set (B).\n'
              '- Calibration: in the lowest band the signatures say ~%.0f%% artefact where the model says ~%.0f%%. The '
              'difference is what\n'
              '  the reads cannot see: artefacts on (nearly) all copies of their haplotype. So P_artefact and its FDR '
@@ -445,7 +447,7 @@ def page_signatures(pdf, cell, sc, sf):
 
 def pooled_at(b, cmin, key):
     sel = [t for t in b['table'] if t['c'] >= cmin]
-    r = walker.rate_interval(sum(t[key] for t in sel), sum(t['P_adjusted'] for t in sel))
+    r = dioscuri.rate_interval(sum(t[key] for t in sel), sum(t['P_adjusted'] for t in sel))
     d = 2 * b['autosomal_bp']
     return r[0] * d, r[1] * d, r[2] * d
 
@@ -515,7 +517,7 @@ def page_next(pdf):
              '    and looks like an artefact; in copy-neutral LOH the same applies. Such regions need separate '
              'treatment (blasts, below).\n'
              '3. One φ distribution and one prior per cell: no dependence on depth, context or region yet.\n'
-             '4. WS and the PTATO thresholds are unchanged; "supported (posterior)" (P_artefact <= 0.1) is a QC class '
+             '4. DS and the PTATO thresholds are unchanged; "supported (posterior)" (P_artefact <= 0.1) is a QC class '
              'until the test.\n\n'
              'Test design (cells and copy number from the chromosome QC plots)\n\n'
              '- B cells at diagnosis (age ~4): PQD6GTDBBA69 (batch 3), PQD6GTDBBA74 (batch 8; excellent), '
@@ -530,7 +532,7 @@ def page_next(pdf):
              'the end of chr20.\n'
              '- Truth set: mutations shared by >= 2 of the 4 blasts (independent amplifications; artefacts are '
              'private). Measure how often they\n'
-             '  are scored, their P_artefact and WS: sensitivity and calibration. Exclude the altered regions above '
+             '  are scored, their P_artefact and DS: sensitivity and calibration. Exclude the altered regions above '
              '(or analyse them apart).\n'
              '- Burden: diagnosis B cells against the ~100-200 expectation. All 8 cells are new to the tests (the '
              'side-by-side cell is not one of them).\n'
@@ -575,7 +577,7 @@ def main():
     ap.add_argument('--run', default=os.path.join(DEFAULT_BASE, 'analysis', 'runs', 'D_default'))
     ap.add_argument('--cell', default='PQD6GTDBBAE9')
     ap.add_argument('--signatures', default=os.path.join(DEFAULT_BASE, 'signatures_PQD6.tsv'))
-    ap.add_argument('--out', default=os.path.join(HERE, 'Walker_3.0.0_artefact_model.pdf'))
+    ap.add_argument('--out', default=os.path.join(DOCS, 'method', 'Dioscuri_1.0.0_artefact_model.pdf'))
     a = ap.parse_args()
     cfg, nz, rows, models, burden = prepare(a.run, a.cell)
     sc = snv_candidates(rows)

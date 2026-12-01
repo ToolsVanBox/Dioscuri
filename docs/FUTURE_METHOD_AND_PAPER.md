@@ -1,6 +1,6 @@
 # Beyond Walker 3.0.0 (and LiRA): ideas for an improved method and a methods paper
 
-Status: **parked** (2026-11-30); section 3 items 1-5 implemented 2026-11-30 / 12-01. Reference notes from the Walker side-by-side test (cell PQD6GTDBBAE9, 15x, run
+Status (2026-12-01): the tool is now **Dioscuri 1.0.0** (renamed after the 8-cell test; a corrected Walker 2.x is kept as Walker 3.0.0). Section 3 items 1-5 implemented, plus admixture (purity), per-cell FDR classes and a copy-number table. Reference notes from the Walker side-by-side test (cell PQD6GTDBBAE9, 15x, run
 2026-11-27; analysis in `~/PTATO/walker_side_by_side/`). Two tracks:
 
 - **Now (no new data needed):** refine Walker 3.0.0 with a better noise model and a learned PTA artefact model

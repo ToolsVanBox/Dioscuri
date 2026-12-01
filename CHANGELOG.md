@@ -1,6 +1,34 @@
 # Changelog
 
-## 3.0.0 (in development)
+The changes from Walker 2.2.0, as tables (bugs, method), are in `docs/CHANGES.md`. This file is the development log.
+
+## Dioscuri 1.0.0 (2026-12-01, in development)
+
+Walker 3.0.0-dev renamed to **Dioscuri** (DIscovery Of Somatic Changes Using Read-linked Inference): the method has
+gone well beyond correcting Walker. A corrected Walker 2.x (bug fixes and the haplotype-specific test only) stays
+Walker 3.0.0.
+- **Names**: `dioscuri.py`; outputs `<prefix>.dioscuri.{vcf,bed,txt,pairs.txt,qc.tsv,qc.pdf,burden.txt}`; VCF FORMAT
+  `DS` (was WS), `DSN`, `DSB`, `DSF`, `DSD`, `DSP`, new `DSC` (class) and `DSR` (copy-number region); header lines
+  `##dioscuri*`; TXT columns `DS*`; options `--qc-ds-low/high`.
+- **Admixture (purity)**: per-cell share c of DNA from a cell without the mutations, estimated with the artefact model
+  (`--purity auto|value`); used in DS and P_artefact; QC warning at c >= 3%. Found in the 8-cell test (one blast).
+- **φ grid capped at 0.8** (0.9 absorbed admixed true mutations).
+- **Classes per cell**: supported = largest set with expected FDR <= `--max-fdr` (0.1) and P_artefact <=
+  `--max-call-p` (0.5); contradicted = DS < 1; VCF `DSC`. Replaces `--posterior-supported`. Without an artefact model:
+  supported = DS >= 10.
+- **`--cnv-table`**: copy-number / LOH regions per cell; candidates there leave the model fit and the FDR threshold and
+  are flagged (`DSR`, TXT `cnv`).
+- **`--signature-floor`**: drawn next to the signature-check band shares; without it the lowest band is marked as an
+  upper bound of the floor.
+- QC: overview classes = the per-cell classes; artefact page shows purity, FDR threshold, the floor; qc.tsv
+  `purity_admixture`, `purity_loglik_gain`, `max_fdr`, `*_fdr_threshold`, `*_supported_expected_fdr`,
+  `*_ds_high_expected_fdr`, `cnv_regions`, `candidates_in_cnv_regions`.
+- Tests: purity recovery, FDR threshold, classes and the copy-number table (41 tests).
+- Docs reorganised: `docs/README.md` (index), `docs/method/` (method PDFs), `docs/walker_2.2.0/` (the 2.2.0 issues),
+  `docs/logo/` (with `drafts/`, `fonts/`), `docs/scripts/` (all generators). New: `docs/VCF_FIELDS.md` and
+  `docs/method/Dioscuri_1.0.0_VCF_fields.pdf` (`make_vcf_fields_table.py`; checks the field list against `dioscuri.py`).
+
+## Development history as Walker 3.0.0-dev (names as they were then: walker.py, WS, ...)
 
 ### 2026-12-01
 - **Learned artefact model** (default on; `--no-artefact-model`, `--artefact-model-min-candidates`,

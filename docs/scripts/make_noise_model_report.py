@@ -3,12 +3,12 @@
 Why Walker needs a robust, depth-aware background discordance model, and what it changes: one PDF from a finished
 Walker run (its pairs.txt, txt, burden.txt and qc.tsv), plus a preview of the new QC report on the same data.
 
-    python3 docs/make_noise_model_report.py [--run DIR] [--cell CELL] [--out PDF] [--preview-dir DIR]
+    python3 docs/scripts/make_noise_model_report.py [--run DIR] [--cell CELL] [--out PDF] [--preview-dir DIR]
 
-Needs matplotlib, numpy, scipy (signature fit); imports walker.py (the noise model, scoring, QC report) and
+Needs matplotlib, numpy, scipy (signature fit); imports dioscuri.py (the noise model, scoring, QC report) and
 make_walker_2x_impact.py (signature helpers).
 
-The run (default: the side-by-side run D of PQD6GTDBBAE9, Walker 3.0.0 with one pooled epsilon) was made before the
+The run (default: the side-by-side run D of PQD6GTDBBAE9, Dioscuri 1.0.0 with one pooled epsilon) was made before the
 noise model existed. Candidates are re-scored from the counts in its txt:
   - candidates linked through one haplotype block: exact (the block's fragments per haplotype are in the txt);
   - gHets that fail the genome-wide gHet QC are dropped; a candidate whose informative gHets all fail becomes
@@ -22,18 +22,20 @@ import math
 import os
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
+HERE = os.path.dirname(os.path.abspath(__file__))     # docs/scripts
+DOCS = os.path.dirname(HERE)                          # docs
+ROOT = os.path.dirname(DOCS)                          # the repo (dioscuri.py)
+sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
-os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('TMPDIR', '/tmp'), 'walker_mpl'))
+os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('TMPDIR', '/tmp'), 'dioscuri_mpl'))
 
 import numpy as np  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 
-import walker  # noqa: E402
+import dioscuri  # noqa: E402
 import make_walker_2x_impact as imp  # noqa: E402
-from make_walker_diagrams import (INK, INK2, GRID, MUT_FILL, MUT_EDGE, OTH_FILL, OTH_EDGE, title, footer,  # noqa: E402
+from make_dioscuri_diagrams import (INK, INK2, GRID, MUT_FILL, MUT_EDGE, OTH_FILL, OTH_EDGE, title, footer,  # noqa: E402
                                   canvas, base, arrow)
 from matplotlib.patches import FancyBboxPatch, Rectangle  # noqa: E402
 
@@ -80,6 +82,7 @@ def load_txt(path):
         head = f.readline().rstrip('\n').split('\t')
         for line in f:
             r = dict(zip(head, line.rstrip('\n').split('\t')))
+            r = {('DS' + k[2:] if k.startswith('WS') else k): v for k, v in r.items()}    # Walker-era column names
             gl = []
             for d in r['ghets'].split(';'):
                 if d in ('', '.'):
@@ -92,19 +95,19 @@ def load_txt(path):
     return out
 
 
-def ws_old(a0, r0, a1, r1, eps, phi=0.5):
+def ds_old(a0, r0, a1, r1, eps, phi=0.5):
     """The 3.0.0 score before 2026-11-30 (both orientations scored), for the decomposition of the changes."""
     lt, lf = [], []
     for am, rm, ao, ro in ((a0, r0, a1, r1), (a1, r1, a0, r0)):
         other = ao * math.log10(eps) + ro * math.log10(1 - eps)
         lt.append(am * math.log10(1 - eps) + rm * math.log10(eps) + other)
         lf.append(am * math.log10(phi) + rm * math.log10(1 - phi) + other)
-    ws = -10 * (walker.log10_sum_exp(lf) - walker.log10_sum_exp(lt + lf))
+    ws = -10 * (dioscuri.log10_sum_exp(lf) - dioscuri.log10_sum_exp(lt + lf))
     return max(ws, 0.0)
 
 
 def rescore(txt_rows, nz, phi=0.5):
-    """Per candidate: old WS (as run), orientation fix only, noise model; plus the QC-report fields."""
+    """Per candidate: old DS (as run), orientation fix only, noise model; plus the QC-report fields."""
     flags = nz['flags']
     out = []
     for r in txt_rows:
@@ -116,13 +119,13 @@ def rescore(txt_rows, nz, phi=0.5):
                'fragments': int(num(r['fragments']) or 0), 'ghets_informative': int(num(r['ghets_informative']) or 0),
                'discordant_fraction': num(r['discordant_fraction']),
                'composite_c': None if r['composite_c'] == 'NA' else int(r['composite_c']),
-               'WS_as_run': num(r['WS'])}
+               'DS_as_run': num(r['DS'])}
         pos = res['pos']
         inf = [g for g in r['ghet_list'] if g[1] + g[3] > 0]
         ok = [g for g in inf if (r['chrom'], g[0] - 1) not in flags]
         res['ghets_qc_failed'] = len(inf) - len(ok)
-        if res['WS_as_run'] is None or not ok:
-            res.update(WS=None, WS_single=None, WS_fixed=None, WS_orient=None, noise_w=None, n_link=None,
+        if res['DS_as_run'] is None or not ok:
+            res.update(DS=None, DS_single=None, DS_fixed=None, DS_orient=None, noise_w=None, n_link=None,
                        d_link=None, exact=None)
             out.append(res)
             continue
@@ -139,18 +142,18 @@ def rescore(txt_rows, nz, phi=0.5):
             exact = False
         n = sum(counts)
         d = min(abs(g[0] - pos) for g in ok)
-        w = walker.noise_w(nz, n, d)
-        res.update(WS=walker.ws_haplotype(*counts, nz['eps'], phi, w, nz['q']),
-                   WS_single=walker.ws_haplotype(*counts, nz['eps_single'], phi),
-                   WS_fixed=walker.ws_haplotype(*counts, 0.001, phi),
-                   WS_orient=walker.ws_haplotype(*counts, nz['eps_single'], phi),
-                   WS_old_check=ws_old(*counts, nz['eps_single'], phi), noise_w=w, n_link=n, d_link=d, exact=exact,
+        w = dioscuri.noise_w(nz, n, d)
+        res.update(DS=dioscuri.ds_haplotype(*counts, nz['eps'], phi, w, nz['q']),
+                   DS_single=dioscuri.ds_haplotype(*counts, nz['eps_single'], phi),
+                   DS_fixed=dioscuri.ds_haplotype(*counts, 0.001, phi),
+                   DS_orient=dioscuri.ds_haplotype(*counts, nz['eps_single'], phi),
+                   DS_old_check=ds_old(*counts, nz['eps_single'], phi), noise_w=w, n_link=n, d_link=d, exact=exact,
                    counts=counts)
         out.append(res)
     return out
 
 
-def ws_class(ws):
+def ds_class(ws):
     if ws is None:
         return 'unscored'
     return 'contradicted' if ws < 1 else ('supported' if ws >= 10 else 'intermediate')
@@ -168,13 +171,13 @@ def page_need(pdf, cell, pairs, cfg, eps_res, nz):
           'both haplotypes. A true mutation shows such noise too; Walker must know how much to expect.' % cell)
     usable = []
     for row in pairs:
-        status, total, minor, _ = walker.classify_pair(row, cfg)
+        status, total, minor, _ = dioscuri.classify_pair(row, cfg)
         if status == 'usable':
             flagged = (row[0], row[1] - 1) in nz['flags'] or (row[0], row[2] - 1) in nz['flags']
             usable.append((total, minor, row[2] - row[1], flagged))
     # A: depth, before and after gHet QC
     ax = fig.add_axes([0.06, 0.5, 0.26, 0.32])
-    edges = walker.NOISE_DEPTH_BINS
+    edges = dioscuri.NOISE_DEPTH_BINS
     labs = ['%d-%d' % (a, b - 1) for a, b in zip(edges, edges[1:])] + ['%d+' % edges[-1]]
 
     def by_bin(sel, key):
@@ -231,7 +234,7 @@ def page_need(pdf, cell, pairs, cfg, eps_res, nz):
     ax.set_title('C. A few gHets are out of step', fontsize=11, weight='bold', loc='left', color=INK)
     # D: distance
     ax = fig.add_axes([0.06, 0.1, 0.26, 0.28])
-    dedges = walker.NOISE_DIST_BINS
+    dedges = dioscuri.NOISE_DIST_BINS
     dl = ['%d-%d' % (a, b) for a, b in zip(dedges, dedges[1:])] + ['%d+' % dedges[-1]]
     g = collections.defaultdict(lambda: [0, 0, 0])
     for t in usable:
@@ -392,7 +395,7 @@ def page_template_switch(pdf, nz):
 
 def depth_distance_summary(pairs, cfg, nz):
     """Numbers for the depth-vs-distance note: depth of short and long links, stratified discordance, odds ratios."""
-    a = np.array(walker.noise_pairs(pairs, cfg, nz['flags']), float)
+    a = np.array(dioscuri.noise_pairs(pairs, cfg, nz['flags']), float)
     n, k, d = a[:, 0], a[:, 1], a[:, 2]
     short, long_ = d < 100, d >= 300
     mid = (n >= 10) & (n < 20)
@@ -411,7 +414,7 @@ def page_model(pdf, cell, pairs, cfg, nz):
     ax = fig.add_axes([0.06, 0.5, 0.26, 0.32])
     ns = list(range(2, 61))
     for d, colr in zip((100, 200, 300, 400), ('#c7e9c0', '#74c476', '#31a354', '#006d2c')):
-        ax.plot(ns, [walker.noise_w(nz, n, d) for n in ns], color=colr, lw=2.2, label='%d bp' % d)
+        ax.plot(ns, [dioscuri.noise_w(nz, n, d) for n in ns], color=colr, lw=2.2, label='%d bp' % d)
     ax.axvline(nz['caps'][0], color=INK2, ls=':', lw=0.8)
     ax.set_ylim(0, 0.7)
     ax.set_xlabel('fragments at the locus (depth)', fontsize=9.5)
@@ -422,7 +425,7 @@ def page_model(pdf, cell, pairs, cfg, nz):
     for i, (by, xl) in enumerate((('depth', 'fragments linking the pair (depth)'),
                                   ('distance', 'distance between the gHets (bp)'))):
         ax = fig.add_axes([0.39 + i * 0.33, 0.5, 0.26, 0.32])
-        cal = walker.noise_calibration(pairs, cfg, nz, by, 50)
+        cal = dioscuri.noise_calibration(pairs, cfg, nz, by, 50)
         xs = np.arange(len(cal))
         obs = [c[5] for c in cal]
         ax.errorbar(xs, obs, yerr=[[o - c[6] for o, c in zip(obs, cal)], [c[7] - o for o, c in zip(obs, cal)]],
@@ -452,18 +455,18 @@ def page_model(pdf, cell, pairs, cfg, nz):
              'the fitted odds of a noisy locus rise %.0fx with depth (4 to %d fragments) and %.0fx with distance '
              '(0 to %d bp).'
              % (cell, nz['eps'], nz['q'], nz['w_coef'][0], nz['w_coef'][1], nz['w_coef'][2], nz['caps'][0],
-                nz['caps'][1], walker.noise_w(nz, 8, 100), walker.noise_w(nz, 20, 150), walker.noise_w(nz, 40, 300),
+                nz['caps'][1], dioscuri.noise_w(nz, 8, 100), dioscuri.noise_w(nz, 20, 150), dioscuri.noise_w(nz, 40, 300),
                 nz['ghets_flagged'], nz['pairs_after_qc'], *depth_distance_summary(pairs, cfg, nz)),
              fontsize=10, color=INK, va='top', linespacing=1.6)
     fig.text(0.06, 0.155,
-             'In the score (walker.ws_haplotype): the true-mutation model of the mutated haplotype becomes\n'
+             'In the score (dioscuri.ds_haplotype): the true-mutation model of the mutated haplotype becomes\n'
              '    P(ALT a, REF r | true) = (1 - w) (1 - ε)^a ε^r + w (1 - q)^a q^r,   w = w(depth of the link, distance '
              'to the gHet)\n'
              'The artefact model (ALT on a fraction φ = 0.5 of the haplotype\'s copies) is unchanged, so an artefact '
              'with REF on about half of its fragments\nstays contradicted; a true mutation with 1-2 REF fragments at a '
              'deep, noisy locus is no longer rejected, and one REF fragment at a shallow clean locus counts fully.',
              fontsize=10, color=INK, va='top', linespacing=1.6)
-    footer(fig, 'Same EM and features as walker.estimate_noise (2026-11-30). Bins with < 50 pairs not shown.')
+    footer(fig, 'Same EM and features as dioscuri.estimate_noise (2026-11-30). Bins with < 50 pairs not shown.')
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -471,15 +474,15 @@ def page_model(pdf, cell, pairs, cfg, nz):
 def page_curves(pdf, nz):
     fig = plt.figure(figsize=(16.5, 10.2))
     title(fig, 'What the model does to one candidate',
-          'WS against ALT fragments on the mutated haplotype, with 0, 1 or 2 REF fragments there, at a shallow and a '
+          'DS against ALT fragments on the mutated haplotype, with 0, 1 or 2 REF fragments there, at a shallow and a '
           'deep locus (other haplotype: 0 / 20 fragments), 150 bp from the gHet.')
     for i, (other, lab) in enumerate(((0, 'shallow locus'), (20, 'deep locus (+20 fragments of the other haplotype)'))):
         ax = fig.add_axes([0.06 + i * 0.48, 0.18, 0.4, 0.6])
         ns = list(range(1, 26))
         for r, colr in ((0, '#1b9e77'), (1, '#d95f02'), (2, '#7570b3')):
-            ax.plot(ns, [imp.lws(ws_old(a, r, 0, other, nz['eps_single'])) for a in ns], color=colr, lw=1.3, ls=':')
-            ax.plot(ns, [imp.lws(walker.ws_haplotype(a, r, 0, other, nz['eps'], 0.5,
-                                                     walker.noise_w(nz, a + r + other, 150), nz['q'])) for a in ns],
+            ax.plot(ns, [imp.lws(ds_old(a, r, 0, other, nz['eps_single'])) for a in ns], color=colr, lw=1.3, ls=':')
+            ax.plot(ns, [imp.lws(dioscuri.ds_haplotype(a, r, 0, other, nz['eps'], 0.5,
+                                                     dioscuri.noise_w(nz, a + r + other, 150), nz['q'])) for a in ns],
                     color=colr, lw=2.4, label='%d REF on the mutated haplotype' % r)
         top = 1.7
         ax.axhspan(imp.lws(10), top, color='#d5ecd9', lw=0, zorder=0)
@@ -488,7 +491,7 @@ def page_curves(pdf, nz):
         ax.set_xlim(1, 25)
         imp.ws_ticks(ax, top)
         ax.set_xlabel('ALT fragments on the mutated haplotype', fontsize=10)
-        ax.set_ylabel('WS', fontsize=10)
+        ax.set_ylabel('DS', fontsize=10)
         style(ax)
         ax.set_title(lab, fontsize=12, weight='bold', loc='left', color=INK)
         if i == 0:
@@ -502,26 +505,26 @@ def page_curves(pdf, nz):
              'One REF fragment now weighs as it should at a clean locus (ε ≈ %.3f; the old single epsilon %.3f forgave '
              'it). At the deep locus REF fragments are tolerated a little more than at\nthe shallow one (noisy loci '
              'are more common there), but still less than before: in this cell the single epsilon overstated the '
-             'noise at every depth once bad gHets are removed.\nClean evidence: WS per fragment rises slightly '
+             'noise at every depth once bad gHets are removed.\nClean evidence: DS per fragment rises slightly '
              '(smaller ε). The dotted curves also show the old orientation artefact: 1-2 ALT with REF scored higher '
              'than more ALT.' % (nz['eps'], nz['eps_single']),
              fontsize=9.5, color=INK, linespacing=1.5)
-    footer(fig, 'Green band: supported (WS >= 10), red band: contradicted (WS < 1), thresholds as configured now.')
+    footer(fig, 'Green band: supported (DS >= 10), red band: contradicted (DS < 1), thresholds as configured now.')
     pdf.savefig(fig)
     plt.close(fig)
 
 
 def page_impact(pdf, cell, rows, sig_args):
-    sc = [r for r in rows if r['WS_as_run'] is not None]
+    sc = [r for r in rows if r['DS_as_run'] is not None]
     fig = plt.figure(figsize=(16.5, 10.2))
     title(fig, 'Impact on the test cell',
-          '%s: %d candidates scored in the run (Walker 3.0.0, single epsilon); re-scored with gHet QC, the noise model '
+          '%s: %d candidates scored in the run (Dioscuri 1.0.0, single epsilon); re-scored with gHet QC, the noise model '
           'and the orientation fix.' % (cell, len(sc)))
     # class change table
     ax = fig.add_axes([0.11, 0.6, 0.26, 0.22])
     ax.axis('off')
     cols = list(CLASSES) + ['unscored']
-    tab = [[sum(1 for r in sc if ws_class(r['WS_as_run']) == a and ws_class(r['WS']) == b) for b in cols]
+    tab = [[sum(1 for r in sc if ds_class(r['DS_as_run']) == a and ds_class(r['DS']) == b) for b in cols]
            for a in CLASSES]
     t = ax.table(cellText=[[str(v) for v in row] for row in tab], rowLabels=list(CLASSES),
                  colLabels=list(cols), loc='center', cellLoc='center')
@@ -535,9 +538,9 @@ def page_impact(pdf, cell, rows, sig_args):
     ax.set_title('A. Classes before (rows) and now (columns)', fontsize=11, weight='bold', loc='left', color=INK)
     # decomposition of the changes
     ax = fig.add_axes([0.42, 0.53, 0.24, 0.29])
-    steps = [('before (as run)', 'WS_as_run'), ('+ orientation fix', 'WS_orient'), ('+ gHet QC and\nnoise model', 'WS')]
+    steps = [('before (as run)', 'DS_as_run'), ('+ orientation fix', 'DS_orient'), ('+ gHet QC and\nnoise model', 'DS')]
     for j, (lab, key) in enumerate(steps):
-        cnt = collections.Counter(ws_class(r[key]) for r in sc)
+        cnt = collections.Counter(ds_class(r[key]) for r in sc)
         bottom = 0
         for c in ('contradicted', 'intermediate', 'supported', 'unscored'):
             ax.bar(j, cnt[c], bottom=bottom, color=CLS_COL[c], width=0.6, edgecolor='white')
@@ -549,8 +552,8 @@ def page_impact(pdf, cell, rows, sig_args):
     ax.set_ylabel('candidates', fontsize=9.5)
     style(ax)
     ax.set_title('B. Step by step', fontsize=11, weight='bold', loc='left', color=INK)
-    # WS vs depth before / now
-    for i, (key, lab) in enumerate((('WS_as_run', 'before'), ('WS', 'now'))):
+    # DS vs depth before / now
+    for i, (key, lab) in enumerate((('DS_as_run', 'before'), ('DS', 'now'))):
         ax = fig.add_axes([0.73, 0.53 + 0 * i, 0.24, 0.29]) if i == 0 else fig.add_axes([0.73, 0.12, 0.24, 0.29])
         sel = [r for r in sc if r[key] is not None]
         x = [r['fragments'] for r in sel]
@@ -565,9 +568,9 @@ def page_impact(pdf, cell, rows, sig_args):
         ax.set_ylim(0, 1.8)
         imp.ws_ticks(ax, 1.8)
         ax.set_xlabel('informative fragments', fontsize=9.5)
-        ax.set_ylabel('WS', fontsize=9.5)
+        ax.set_ylabel('DS', fontsize=9.5)
         style(ax, None)
-        ax.set_title('%s. WS vs depth, %s' % ('CD'[i], lab), fontsize=11, weight='bold', loc='left', color=INK)
+        ax.set_title('%s. DS vs depth, %s' % ('CD'[i], lab), fontsize=11, weight='bold', loc='left', color=INK)
     # artefact share by class, before / now (signature fit)
     ax = fig.add_axes([0.05, 0.12, 0.6, 0.28])
     chans, sigs, cosmic, art = sig_args
@@ -575,9 +578,9 @@ def page_impact(pdf, cell, rows, sig_args):
     idx = set(chans)
     x = 0
     ticks, tl = [], []
-    for key, lab, colr in (('WS_as_run', 'before', OLD), ('WS', 'now', NEW)):
+    for key, lab, colr in (('DS_as_run', 'before', OLD), ('DS', 'now', NEW)):
         for c in CLASSES:
-            ctx = [r['context'] for r in sc if r['kind'] == 'SNV' and r['context'] in idx and ws_class(r[key]) == c]
+            ctx = [r['context'] for r in sc if r['kind'] == 'SNV' and r['context'] in idx and ds_class(r[key]) == c]
             if len(ctx) >= 10:
                 est, lo, hi = imp.artefact_share(ctx, chans, sigs[art], true_sigs)
                 print('signature share %s %s: n=%d %.2f (%.2f-%.2f)' % (lab, c, len(ctx), est, lo, hi))
@@ -595,7 +598,7 @@ def page_impact(pdf, cell, rows, sig_args):
     style(ax)
     ax.set_title('E. Artefact share of each class (SNVs; signature fit %s vs dataset signatures; bootstrap 90%%)' % art,
                  fontsize=11, weight='bold', loc='left', color=INK)
-    deep = [r for r in sc if r['WS'] is not None and r['fragments'] >= 20]
+    deep = [r for r in sc if r['DS'] is not None and r['fragments'] >= 20]
     if deep:
         fr = sorted(r['counts'][1] / (r['counts'][0] + r['counts'][1]) for r in deep)
         exp_disc = sum((1 - r['noise_w']) * r_eps + r['noise_w'] * r_q for r, r_eps, r_q in
@@ -624,11 +627,11 @@ def page_limits(pdf):
              'half of the copies (φ = 0.5). In PTA an early copy error\n    followed by loss of the sister copies can '
              'put it on nearly all of them; such an artefact looks like a true mutation, and at deep, noisy loci the\n'
              '    model now forgives a REF fragment or two more readily. Next step: learn the distribution of φ and the '
-             'share of artefacts among the candidates\n    per cell (EM over the candidates), so that WS becomes a '
+             'share of artefacts among the candidates\n    per cell (EM over the candidates), so that DS becomes a '
              'calibrated posterior and thresholds can be set on P(artefact).\n\n'
-             '2. Priors. WS still assumes a candidate is as likely to be an artefact as a mutation. Signature fits '
+             '2. Priors. DS still assumes a candidate is as likely to be an artefact as a mutation. Signature fits '
              'suggest 80-98% of candidates are artefacts in this cell.\n\n'
-             '3. Thresholds. Supported (WS >= 10) and contradicted (WS < 1) are unchanged. On this cell WS 10-20 still '
+             '3. Thresholds. Supported (DS >= 10) and contradicted (DS < 1) are unchanged. On this cell DS 10-20 still '
              'looked largely artefact-like (see\n    Walker_2.2.0_coverage_imbalance.pdf, page 5); revisit after 1-2, '
              'on more cells.\n\n'
              '4. Chimeras between distant loci (not the two homologues) are removed by the read filters (proper pairs, '
@@ -641,20 +644,21 @@ def page_limits(pdf):
 
 # ---------------------------------------------------------------------------------------------- QC preview
 def qc_preview(out_dir, cell, run, pairs, cfg, eps_res, nz, rows, qc_old):
-    """The new QC report drawn on the re-scored candidates (walker.write_qc_pdf), burden recomputed."""
+    """The new QC report drawn on the re-scored candidates (dioscuri.write_qc_pdf), burden recomputed."""
     wcfg = dict(cfg)
-    wcfg.update({'output': os.path.join(out_dir, cell + '.preview_noise_model'), 'cells': [cell],
+    wcfg.update({'output': os.path.join(out_dir, cell + '.dioscuri_preview'), 'cells': [cell],
                  'somatic': cell + '.somatic.vcf.gz (re-scored from run D)', 'germline': 'germline.vcf.gz',
                  'ghet_sample': 'PQD6GBDBMS1', 'mate_linkage': True, 'min_mapq': 20, 'min_bq': 20,
-                 'max_insert': 1000, 'legacy_scoring': False, 'qc_ws_low': 1.0, 'qc_ws_high': 10.0,
+                 'max_insert': 1000, 'legacy_scoring': False, 'qc_ds_low': 1.0, 'qc_ds_high': 10.0,
                  'reference': 'yes', 'profile_min_fragments': 3, 'profile_min_variants': 20,
                  'artefact_fraction': 0.5, 'signatures_path': cfg['signatures_path'],
-                 'signatures': walker.load_signatures(cfg['signatures_path'], ['SBSblood']),
+                 'signatures': dioscuri.load_signatures(cfg['signatures_path'], ['SBSblood']),
                  'burden_min_c': 5, 'burden_max_c': 30, 'burden_block_size': 100000,
-                 'artefact_model': True, 'artefact_model_min_candidates': 50, 'posterior_supported': 0.1})
+                 'artefact_model': True, 'artefact_model_min_candidates': 50, 'max_fdr': 0.1, 'max_call_p': 0.5,
+                 'purity': None, 'cnv': {}, 'cnv_table': None, 'signature_floor': None})
     sig_file = os.path.join(DEFAULT_BASE, 'signatures_PQD6.tsv')
     if os.path.exists(sig_file):
-        allsig = dict(walker.load_signatures(sig_file, []))
+        allsig = dict(dioscuri.load_signatures(sig_file, []))
         wcfg['signature_check'] = {'artefact': ('PTA_f_proposed', allsig['PTA_f_proposed']),
                                    'true': [(n, allsig[n]) for n in SIGNATURE_CHECK_TRUE]}
     qrows = []
@@ -663,14 +667,14 @@ def qc_preview(out_dir, cell, run, pairs, cfg, eps_res, nz, rows, qc_old):
         r2['ghets_in_window'] = r['ghets_in_window']
         if r2['context'] in ('NA', None):
             r2['context'] = None
-        if r2['WS'] is None:
-            r2['WS_fixed'] = r2['WS_single'] = None
+        if r2['DS'] is None:
+            r2['DS_fixed'] = r2['DS_single'] = None
         r2['block_counts'] = [tuple(r['counts']) + (r['noise_w'],)] if r.get('counts') else []
         qrows.append((r['chrom'], r['pos'], r2))
     eps_res = dict(eps_res)
-    eps_res['artefact'] = walker.estimate_artefact_model(wcfg, qrows, nz)
-    walker.apply_artefact_model(qrows, nz, eps_res['artefact'])
-    m = walker.qc_metrics(wcfg, cell, qrows, eps_res)
+    eps_res['artefact'] = dioscuri.estimate_artefact_model(wcfg, qrows, nz)
+    dioscuri.apply_artefact_model(qrows, nz, eps_res['artefact'], wcfg)
+    m = dioscuri.qc_metrics(wcfg, cell, qrows, eps_res)
     burden = {}
     bpath = os.path.join(run, cell + '.walker.burden.txt')
     if os.path.exists(bpath):
@@ -681,12 +685,12 @@ def qc_preview(out_dir, cell, run, pairs, cfg, eps_res, nz, rows, qc_old):
                 c = line.split('\t')
                 power[int(c[1])] = int(c[3])
         info = (int(qc_old['burden_blocks']), int(qc_old['burden_sampled_bp']), int(qc_old['burden_autosomal_bp']))
-        b = walker.estimate_burden(wcfg, cell, qrows, power, info, nz, pairs, eps_res['artefact'])
+        b = dioscuri.estimate_burden(wcfg, cell, qrows, power, info, nz, pairs, eps_res['artefact'])
         burden[cell] = b
         m['burden_snvs'] = b['burden_pooled']
         m['burden_snvs_posterior'] = b['burden_posterior']
-    walker.write_qc_pdf(wcfg, {cell: m}, {cell: qrows}, {cell: pairs}, {cell: eps_res}, burden)
-    walker.write_qc_tsv(wcfg, {cell: m})
+    dioscuri.write_qc_pdf(wcfg, {cell: m}, {cell: qrows}, {cell: pairs}, {cell: eps_res}, burden)
+    dioscuri.write_qc_tsv(wcfg, {cell: m})
     return wcfg['output'] + '.walker.qc.pdf', burden.get(cell)
 
 
@@ -697,7 +701,7 @@ def main():
     ap.add_argument('--signatures', default=os.path.join(DEFAULT_BASE, 'extra_signatures.tsv'))
     ap.add_argument('--cosmic', default=os.path.join(DEFAULT_BASE, 'signatures_PQD6.tsv'))
     ap.add_argument('--artefact-signature', default='PTA_f_proposed')
-    ap.add_argument('--out', default=os.path.join(HERE, 'Walker_3.0.0_noise_model.pdf'))
+    ap.add_argument('--out', default=os.path.join(DOCS, 'method', 'Dioscuri_1.0.0_noise_model.pdf'))
     ap.add_argument('--preview-dir', default=os.path.join(DEFAULT_BASE, 'analysis'))
     a = ap.parse_args()
     cfg = {'epsilon': 'auto', 'epsilon_min': 1e-4, 'epsilon_max': 0.2, 'epsilon_min_fragments': 4,
@@ -705,14 +709,14 @@ def main():
            'noise_model': 'mixture', 'no_ghet_qc': False, 'ghet_qc_min_pairs': 3, 'ghet_qc_pair_discordance': 0.05,
            'ghet_qc_bad_share': 0.5, 'signatures_path': a.signatures}
     pairs = load_pairs(os.path.join(a.run, a.cell + '.walker.pairs.txt'))
-    eps_res = walker.estimate_epsilon(pairs, cfg)
-    nz = walker.estimate_noise(pairs, cfg, eps_res)
+    eps_res = dioscuri.estimate_epsilon(pairs, cfg)
+    nz = dioscuri.estimate_noise(pairs, cfg, eps_res)
     eps_res['noise'] = nz
     NOISE.update(nz)
     rows = rescore(load_txt(os.path.join(a.run, a.cell + '.walker.txt')), nz)
-    chk = [r for r in rows if r.get('exact') and r['ghets_qc_failed'] == 0 and r['WS'] is not None]
-    bad = [r for r in chk if abs(r['WS_old_check'] - r['WS_as_run']) > 1e-3 * max(1, r['WS_as_run'])]
-    print('reproduced the run\'s WS for %d of %d exact candidates' % (len(chk) - len(bad), len(chk)))
+    chk = [r for r in rows if r.get('exact') and r['ghets_qc_failed'] == 0 and r['DS'] is not None]
+    bad = [r for r in chk if abs(r['DS_old_check'] - r['DS_as_run']) > 1e-3 * max(1, r['DS_as_run'])]
+    print('reproduced the run\'s DS for %d of %d exact candidates' % (len(chk) - len(bad), len(chk)))
     chans, sigs = imp.load_signatures(a.signatures)
     chans2, cosmic = imp.load_signatures(a.cosmic)
     assert chans == chans2
@@ -732,10 +736,10 @@ def main():
               % (b['burden_pooled'], b['burden_pooled_low'], b['burden_pooled_high'], b['burden_fit05'],
                  b['burden_fit'], b['fit_warning'] or 'ok', b['burden_posterior'], b['burden_posterior_low'],
                  b['burden_posterior_high']))
-    sc = [r for r in rows if r['WS_as_run'] is not None]
-    print('classes before:', collections.Counter(ws_class(r['WS_as_run']) for r in sc))
-    print('classes orientation fix:', collections.Counter(ws_class(r['WS_orient']) for r in sc))
-    print('classes now:', collections.Counter(ws_class(r['WS']) for r in sc))
+    sc = [r for r in rows if r['DS_as_run'] is not None]
+    print('classes before:', collections.Counter(ds_class(r['DS_as_run']) for r in sc))
+    print('classes orientation fix:', collections.Counter(ds_class(r['DS_orient']) for r in sc))
+    print('classes now:', collections.Counter(ds_class(r['DS']) for r in sc))
 
 
 if __name__ == '__main__':

@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
 """
-Explanatory diagrams of the Walker score, as two PDFs.
+Explanatory diagrams of the Dioscuri score (and of the Walker 2.2.0 issue), as two PDFs.
 
-    python3 docs/make_walker_diagrams.py [out_dir]      (needs matplotlib; imports walker.py for the scoring functions)
+    python3 docs/scripts/make_dioscuri_diagrams.py [out_dir]      (needs matplotlib; imports dioscuri.py for the scoring functions)
 
-Writes (default out_dir: docs/):
-  Walker_3.0.0_how_it_works.pdf      p1 the steps from inputs to WS and outputs; p2 true mutation vs PTA artefact at
+Writes (default: docs/method/ and docs/walker_2.2.0/; with out_dir both there):
+  Dioscuri_1.0.0_how_it_works.pdf      p1 the steps from inputs to DS / classes; p2 true mutation vs PTA artefact at
                                      read level (which fragments count); p3 linkage, pooling per haplotype block and
-                                     the WS scale
-  Walker_2.2.0_concordance_issue.pdf p1 one artefact scored by 2.2.0 and 3.0.0 (the other haplotype's clean REF reads
-                                     counted as concordant support in 2.2.0); p2 WS against the number of those reads
+                                     the DS scale
+  Walker_2.2.0_concordance_issue.pdf p1 one artefact scored by 2.2.0 and Dioscuri (the other haplotype's clean REF reads
+                                     counted as concordant support in 2.2.0); p2 the scores against the number of those reads
 
-Every WS printed in the figures is computed here with walker.ws_haplotype (3.0.0) and walker.ws_legacy (2.2.0),
-not typed in. 2.2.0 weights: base quality 37 at both sites (74 per read), as in Walker_3.0.0_WS_table.pdf.
+Every score printed in the figures is computed here with dioscuri.ds_haplotype (DS) and dioscuri.ws_legacy (2.2.0 WS),
+not typed in. 2.2.0 weights: base quality 37 at both sites (74 per read), as in Dioscuri_1.0.0_DS_table.pdf.
 """
 import os
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
-os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('TMPDIR', '/tmp'), 'walker_mpl'))
+HERE = os.path.dirname(os.path.abspath(__file__))     # docs/scripts
+DOCS = os.path.dirname(HERE)                          # docs
+ROOT = os.path.dirname(DOCS)                          # the repo (dioscuri.py)
+sys.path.insert(0, ROOT)
+os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('TMPDIR', '/tmp'), 'dioscuri_mpl'))
 
 import matplotlib  # noqa: E402
 matplotlib.use('Agg')
@@ -29,11 +31,11 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 from matplotlib.patches import FancyBboxPatch, Rectangle  # noqa: E402
 
-import walker  # noqa: E402
+import dioscuri  # noqa: E402
 
 EPS = 0.005                   # a typical per-cell background discordance
 BQ_READ = 74                  # 2.2.0 weight of one read: base quality 37 at the gHet + 37 at the candidate
-SUPPORTED, CONTRADICTED = 10.0, 1.0            # thresholds.ini [PTATO] (3.0.0, provisional)
+SUPPORTED, CONTRADICTED = 10.0, 1.0            # DS bands used in the cartoons (Dioscuri classes are per cell)
 OLD_TRUE, OLD_FALSE = 1000.0, 1.0              # ptatoCutoff.R defaults used with 2.2.0 (true / false training sets)
 
 INK, INK2, GRID = '#1f1f1f', '#5c5c5c', '#d9d9d9'
@@ -45,13 +47,13 @@ X_G, X_C = 32, 68             # gHet and candidate positions in the cartoons (0-
 
 
 def ws_new(m_alt, m_ref, o_alt=0, o_ref=0):
-    """3.0.0 WS of one haplotype block: mutated haplotype (m_*) and the other (o_*)."""
-    return walker.ws_haplotype(o_alt, o_ref, m_alt, m_ref, EPS)
+    """Dioscuri DS of one haplotype block: mutated haplotype (m_*) and the other (o_*)."""
+    return dioscuri.ds_haplotype(o_alt, o_ref, m_alt, m_ref, EPS)
 
 
 def ws_old(m_alt, m_ref, o_alt=0, o_ref=0):
     """2.2.0 WS for the same fragments (mutation on the gHet ALT allele): cis = (gHet ALT, ALT) + (gHet REF, REF)."""
-    return walker.ws_legacy((m_alt + o_ref) * BQ_READ, (m_ref + o_alt) * BQ_READ)
+    return dioscuri.ws_legacy((m_alt + o_ref) * BQ_READ, (m_ref + o_alt) * BQ_READ)
 
 
 def cls_new(ws):
@@ -134,7 +136,7 @@ def legend_bases(fig, x, y):
     ax2.text(15, 5, 'other haplotype', va='center', fontsize=8.5, color=INK2)
 
 
-# ------------------------------------------------------------------------------------- 3.0.0 page 1: the steps
+# ---------------------------------------------------------------------------------- Dioscuri page 1: the steps
 def box(ax, x, y, w, h, head, body, fill='#f3f3f3', edge='#bdbdbd'):
     ax.add_patch(FancyBboxPatch((x, y), w, h, boxstyle='round,pad=0,rounding_size=1.2',
                                 facecolor=fill, edgecolor=edge, lw=1.0))
@@ -149,7 +151,7 @@ def arrow(ax, x0, y0, x1, y1):
 
 def page_steps(pdf):
     fig = plt.figure(figsize=(16.5, 10.2))
-    title(fig, 'Walker 3.0.0 - how a candidate is scored',
+    title(fig, 'Dioscuri 1.0.0 - how a candidate is scored',
           'One PTA cell at a time. A true mutation sits on one haplotype in every copy; a PTA artefact arises on one '
           'template copy during amplification, so the same haplotype shows both ALT and REF.')
     ax = canvas(fig, [0.02, 0.05, 0.96, 0.84])
@@ -165,15 +167,15 @@ def page_steps(pdf):
         '- germline VCF: gHets =\n  het in the normal\n- SHAPEIT phased VCF\n  of the donor\n- reference FASTA')
 
     # once per cell
-    box(ax, 21, 73, 22, 19, 'Background discordance  ε',
-        'pairs of nearby gHets on the same\nfragments: minor allele-combination\nrate (pairs > 30% discordant or one\n'
-        'haplotype only excluded); fallback 0.001')
-    box(ax, 47, 73, 24, 19, 'Burden power map (optional)',
-        '300 random 100-kb blocks: how many\npositions reach composite coverage c;\n'
-        'd_c from gHet pairs; LiRA fit\nrate(c) = K p^(c-2) + T')
-    box(ax, 75, 73, 24, 19, 'QC report (per cell)',
-        'ε, phase agreement, WS distributions,\n96-channel profiles by class and vs\n'
-        'PTA signatures, burden page')
+    box(ax, 21, 73, 22, 19, 'Noise model + gHet QC',
+        'gHet pairs on the same fragments:\nclean loci at ε, noisy loci at q, share\nof noisy loci by depth and distance;\n'
+        'gHets out of step with neighbours\nare not used')
+    box(ax, 47, 73, 24, 19, 'Artefact model (after scoring)',
+        'EM over all scored candidates:\nshare of artefacts, distribution of φ\n(0.1-0.8), purity (admixture c);\n'
+        'optional copy-number table: regions\nleft out of the fit')
+    box(ax, 75, 73, 24, 19, 'QC report and burden',
+        'noise calibration, artefact model,\nclasses, 96-channel profiles and\nsignature check, warnings (e.g.\n'
+        'admixture), LiRA-style burden')
 
     # per candidate
     steps = [
@@ -196,37 +198,36 @@ def page_steps(pdf):
 
     # score
     m_a, m_r = 4, 0
-    box(ax, 72, 7, 27, 28, 'Walker score (WS)',
+    box(ax, 72, 7, 27, 28, 'Score DS and P_artefact',
         'on the mutated haplotype of each block:\n'
-        '  true      ALT with probability 1 - ε\n'
-        '  artefact  ALT with probability φ = 0.5\n'
-        'WS = -10 log10 P(artefact | data), equal priors;\n'
-        'WS of the candidate = mean over blocks\n\n'
-        'e.g. 4 ALT, 0 REF: WS %s;  2 ALT, 2 REF: WS %s\n'
+        '  true      ALT with probability 1 - ε (noise model)\n'
+        '  artefact  ALT on a fraction φ of the copies\n'
+        'DS = -10 log10 P(artefact | data), φ = 0.5, equal\n'
+        'priors; P_artefact: learned φ, prior and purity\n\n'
+        'e.g. 4 ALT, 0 REF: DS %s;  2 ALT, 2 REF: DS %s\n'
         '(ε = %g)' % (fmt(ws_new(m_a, m_r)), fmt(ws_new(2, 2)), EPS), fill='white')
     arrow(ax, 79.75, 40, 79.75, 35)
-    ax.plot([36, 36, 93.5, 93.5], [73, 67.5, 67.5, 40], color='#8a8a8a', lw=1.2)      # epsilon -> WS
+    ax.plot([36, 36, 93.5, 93.5], [73, 67.5, 67.5, 40], color='#8a8a8a', lw=1.2)      # models -> DS
     arrow(ax, 93.5, 40, 93.5, 35)
-    ax.text(37, 68.3, 'ε of this cell', fontsize=8, color=INK2)
+    ax.text(37, 68.3, 'noise and artefact model of this cell', fontsize=8, color=INK2)
 
     # classes and outputs
-    tag(ax, 22, 28, 'supported   WS >= %g' % SUPPORTED, CLS['supported'])
+    tag(ax, 22, 28, 'supported   largest set with expected FDR <= 0.1 (per cell)', CLS['supported'])
     tag(ax, 22, 21, 'intermediate', CLS['intermediate'])
-    tag(ax, 22, 14, 'contradicted   WS < %g  (needs REF on the mutated haplotype)' % CONTRADICTED,
+    tag(ax, 22, 14, 'contradicted   DS < %g  (needs REF on the mutated haplotype)' % CONTRADICTED,
         CLS['contradicted'])
-    ax.text(22, 7.5, 'no linked gHet / no ALT fragment linked: unscored (no WS)', fontsize=8.5, color=INK2,
+    ax.text(22, 7.5, 'no linked gHet / no ALT fragment linked: unscored (no DS)', fontsize=8.5, color=INK2,
             va='center')
-    ax.text(22, 33.5, 'Classes (thresholds.ini [PTATO], provisional)', fontsize=9.5, weight='bold', color=INK)
+    ax.text(22, 33.5, 'Classes, set per cell (VCF DSC)', fontsize=9.5, weight='bold', color=INK)
     box(ax, 1, 7, 18, 22, 'Outputs -> PTATO',
-        '- VCF FORMAT WS, WSN, WSB,\n  WSF, WSD; TXT per candidate\n- PTATO: supported / contradicted\n'
-        '  calls set the Walker half of the\n  PTAprob cutoff; contradicted\n  PASS calls are flagged')
-    footer(fig, 'Walker 3.0.0 (ToolsVanBox/Walker, dev/walker-3.0.0). Defaults shown; see README and '
-                'docs/WALKER_3.0.0_REPORT.md for the options.')
+        '- VCF FORMAT DS, DSP, DSC,\n  DSN, DSB, DSF, DSD, DSR;\n  TXT per candidate\n- PTATO: supported / contradicted\n'
+        '  calls set the linked-read half\n  of the PTAprob cutoff')
+    footer(fig, 'Dioscuri 1.0.0 (successor of Walker 2.2.0). Defaults shown; see README and docs/CHANGES.md.')
     pdf.savefig(fig)
     plt.close(fig)
 
 
-# ---------------------------------------------------------------------- 3.0.0 page 2: true vs artefact (reads)
+# ------------------------------------------------------------------- Dioscuri page 2: true vs artefact (reads)
 def example_panel(fig, rect, heading, frags, template_alt, note):
     ax = canvas(fig, rect)
     ax.text(0, 98, heading, fontsize=13, weight='bold', color=INK, va='top')
@@ -255,13 +256,13 @@ def example_panel(fig, rect, heading, frags, template_alt, note):
             va='center', weight='bold')
     ax.text(93, 24, 'other haplotype\n%d REF: REF under both\nmodels, carries no\nevidence (not counted)'
             % counts['or'], fontsize=8.5, color=INK2, va='center')
-    tag(ax, 93, 40, 'WS = %s\n%s' % (fmt(ws), cls_new(ws)), CLS[cls_new(ws)], fontsize=11)
+    tag(ax, 93, 40, 'DS = %s\n%s' % (fmt(ws), cls_new(ws)), CLS[cls_new(ws)], fontsize=11)
     return counts, ws
 
 
 def page_reads(pdf):
     fig = plt.figure(figsize=(16.5, 10.2))
-    title(fig, 'Walker 3.0.0 - only the mutated haplotype is evidence',
+    title(fig, 'Dioscuri 1.0.0 - only the mutated haplotype is evidence',
           'Fragments are assigned to a haplotype by the gHet allele they carry. A true mutation: every fragment of the '
           'mutated haplotype shows ALT. A PTA artefact: some show ALT, some REF.')
     legend_bases(fig, 0.03, 0.855)
@@ -278,16 +279,16 @@ def page_reads(pdf):
     fig.text(0.03, 0.065, 'Dashed: a mate pair (read 1 covers the gHet, read 2 the candidate) - one fragment. '
              'Faded: fragments of the other haplotype, which show REF whether the candidate is true or an artefact.',
              fontsize=9, color=INK2)
-    footer(fig, 'WS computed with walker.ws_haplotype, one haplotype block, ε = %g, artefact fraction '
+    footer(fig, 'DS computed with dioscuri.ds_haplotype, one haplotype block, ε = %g, artefact fraction '
                 'φ = 0.5.' % EPS)
     pdf.savefig(fig)
     plt.close(fig)
 
 
-# ------------------------------------------------------------ 3.0.0 page 3: linkage, pooling and the WS scale
+# --------------------------------------------------------- Dioscuri page 3: linkage, pooling and the DS scale
 def page_pooling(pdf):
     fig = plt.figure(figsize=(16.5, 10.2))
-    title(fig, 'Walker 3.0.0 - linkage, pooling per haplotype block, and the WS scale',
+    title(fig, 'Dioscuri 1.0.0 - linkage, pooling per haplotype block, and the DS scale',
           'Mate pairs extend linkage from one read (~150 bp) to the insert (~300-500 bp). Fragments linked to '
           'different gHets of one block are pooled, each fragment counted once.')
     ax = canvas(fig, [0.03, 0.08, 0.5, 0.78])
@@ -318,11 +319,11 @@ def page_pooling(pdf):
             fontsize=8.5, color=INK2, va='top')
     one_g = ws_new(3, 0)
     pooled = ws_new(5, 0)
-    ax.text(0, 13, 'per gHet: 3 ALT fragments each -> WS %s;  pooled block: 5 ALT fragments -> WS %s\n'
+    ax.text(0, 13, 'per gHet: 3 ALT fragments each -> DS %s;  pooled block: 5 ALT fragments -> DS %s\n'
             '(2.2.0 averaged per-gHet scores and counted the shared fragment twice)' % (fmt(one_g), fmt(pooled)),
             fontsize=9.5, color=INK, va='top')
 
-    # WS scale table
+    # DS scale table
     tx = fig.add_axes([0.6, 0.16, 0.36, 0.63])
     n_max, k_max = 10, 3
     for n in range(1, n_max + 1):
@@ -341,7 +342,7 @@ def page_pooling(pdf):
     tx.xaxis.tick_top()
     tx.set_xlabel('REF fragments on the mutated haplotype', fontsize=9.5, color=INK, labelpad=8)
     tx.set_ylabel('ALT fragments on the mutated haplotype', fontsize=9.5, color=INK)
-    fig.text(0.6, 0.875, 'WS for one block (ε = %g)' % EPS, fontsize=12, weight='bold', color=INK)
+    fig.text(0.6, 0.875, 'DS for one block (ε = %g)' % EPS, fontsize=12, weight='bold', color=INK)
     lx = 0.6
     for lab in ('contradicted', 'intermediate', 'supported'):
         fig.patches.append(Rectangle((lx, 0.105), 0.012, 0.018, facecolor=CLS[lab], transform=fig.transFigure,
@@ -350,7 +351,7 @@ def page_pooling(pdf):
         lx += 0.1
     fig.text(0.6, 0.08, 'Any number of other-haplotype fragments leaves these values unchanged.', fontsize=8.5,
              color=INK2)
-    footer(fig, 'Full tables for three ε values: docs/Walker_3.0.0_WS_table.pdf.')
+    footer(fig, 'Full tables for three ε values: docs/method/Dioscuri_1.0.0_DS_table.pdf.')
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -393,20 +394,20 @@ def page_issue_reads(pdf):
         fontsize=10.5)
     bx.add_patch(FancyBboxPatch((0, 6), 100, 40, boxstyle='round,pad=0,rounding_size=2', facecolor='#f6f6f6',
                                 edgecolor='none'))
-    bx.text(3, 42, 'Walker 3.0.0', fontsize=13, weight='bold', color=INK, va='top')
+    bx.text(3, 42, 'Dioscuri 1.0.0', fontsize=13, weight='bold', color=INK, va='top')
     bx.text(3, 34, 'mutated haplotype: %d ALT, %d REF\nother haplotype: not counted' % (m_a, m_r), fontsize=10,
             color=INK, va='top', linespacing=1.5)
     bx.text(3, 20, 'one artefact copy explains 2 ALT + 1 REF far better\nthan a mutation present in every copy',
             fontsize=8.5, color=INK2, va='top')
-    tag(bx, 68, 26, 'WS = %s\n%s' % (fmt(new), cls_new(new)), CLS[cls_new(new)], fontsize=10.5)
-    footer(fig, '2.2.0: walker.ws_legacy (the 2.2.0 bayes_gt / generate_score2 formulas), base quality 37 at both '
-                'sites; 3.0.0: walker.ws_haplotype, ε = %g. True/false sets: ptatoCutoff.R WS >= %g / WS < %g.'
+    tag(bx, 68, 26, 'DS = %s\n%s' % (fmt(new), cls_new(new)), CLS[cls_new(new)], fontsize=10.5)
+    footer(fig, '2.2.0: dioscuri.ws_legacy (the 2.2.0 bayes_gt / generate_score2 formulas), base quality 37 at both '
+                'sites; Dioscuri: dioscuri.ds_haplotype (DS), ε = %g. 2.2.0 true/false sets: ptatoCutoff.R WS >= %g / WS < %g.'
            % (EPS, OLD_TRUE, OLD_FALSE))
     pdf.savefig(fig)
     plt.close(fig)
 
 
-# ------------------------------------------------------------------ 2.2.0 issue page 2: WS vs other-haplotype depth
+# ------------------------------------------------------------ 2.2.0 issue page 2: score vs other-haplotype depth
 def page_issue_curve(pdf):
     fig = plt.figure(figsize=(16.5, 10.2))
     title(fig, 'Walker 2.2.0 - the score followed the depth of the haplotype without the variant',
@@ -417,8 +418,8 @@ def page_issue_curve(pdf):
             ('artefact: 2 ALT, 1 REF on the mutated haplotype', 2, 1, OTH_EDGE, '-')]
     panels = [('Walker 2.2.0', ws_old, OLD_TRUE, OLD_FALSE, '"true" set (WS >= %g)' % OLD_TRUE,
                '"false" set (WS < %g)' % OLD_FALSE),
-              ('Walker 3.0.0', ws_new, SUPPORTED, CONTRADICTED, 'supported (WS >= %g)' % SUPPORTED,
-               'contradicted (WS < %g)' % CONTRADICTED)]
+              ('Dioscuri 1.0.0', ws_new, SUPPORTED, CONTRADICTED, 'DS >= %g' % SUPPORTED,
+               'contradicted (DS < %g)' % CONTRADICTED)]
     for i, (name, f, hi, lo, hi_lab, lo_lab) in enumerate(panels):
         ax = fig.add_axes([0.06 + i * 0.48, 0.22, 0.4, 0.58])
         ys_all = [[f(a, r, 0, n) for n in xs] for _, a, r, _, _ in scen]
@@ -431,14 +432,14 @@ def page_issue_curve(pdf):
             ax.plot(xs, ys, color=col, lw=2, ls=ls)
             ax.plot(xs[::5], ys[::5], 'o', color=col, ms=6, mec='white', mew=1.5)
             yl = ys[-1]
-            ax.annotate('%s\nWS %s at 30' % (lab.split(':')[0], fmt(yl)), xy=(30, yl), xytext=(30.6, yl),
+            ax.annotate('%s\n%s %s at 30' % (lab.split(':')[0], 'WS' if '2.2.0' in name else 'DS', fmt(yl)), xy=(30, yl), xytext=(30.6, yl),
                         fontsize=8.5, color=INK, va='center')
         ax.set_xlim(0, 30)
         ax.set_ylim(0, top)
         ax.set_title(name, fontsize=13, weight='bold', color=INK, loc='left', pad=10)
         ax.set_xlabel('clean REF fragments on the other haplotype', fontsize=10, color=INK)
         if i == 0:
-            ax.set_ylabel('WS', fontsize=10, color=INK)
+            ax.set_ylabel('WS (2.2.0)' if '2.2.0' in name else 'DS', fontsize=10, color=INK)
         ax.grid(axis='y', color=GRID, lw=0.6)
         ax.set_axisbelow(True)
         for s in ('top', 'right'):
@@ -457,24 +458,27 @@ def page_issue_curve(pdf):
              'In 2.2.0 the artefact moved from WS 0 to the "true" calibration set at %d clean fragments of the other '
              'haplotype, and the true mutation\'s score rose from %s to %s with no new evidence.\nThe precision/recall '
              'that sets the Walker half of each cell\'s cutoff was therefore computed on a "true" set enriched for '
-             'deep or allelically imbalanced sites,\nincluding artefacts there. In 3.0.0 both curves are flat.'
+             'deep or allelically imbalanced sites,\nincluding artefacts there. In Dioscuri both curves are flat.'
              % (cross, fmt(ws_old(3, 0, 0, 0)), fmt(ws_old(3, 0, 0, 30))),
              fontsize=9.5, color=INK, va='bottom', linespacing=1.5)
     footer(fig, 'Markers every 5 fragments. 2.2.0: base quality 37 at both sites (weights scale WS roughly linearly); '
-                '3.0.0: ε = %g. Separate y-axes because the two scores are on different scales.' % EPS)
+                'Dioscuri: ε = %g. Separate y-axes because the two scores (WS, DS) are on different scales.' % EPS)
     pdf.savefig(fig)
     plt.close(fig)
 
 
 def main():
-    out = sys.argv[1] if len(sys.argv) > 1 else HERE
-    os.makedirs(out, exist_ok=True)
-    p1 = os.path.join(out, 'Walker_3.0.0_how_it_works.pdf')
+    out = sys.argv[1] if len(sys.argv) > 1 else None
+    d1 = out or os.path.join(DOCS, 'method')
+    d2 = out or os.path.join(DOCS, 'walker_2.2.0')
+    for d in (d1, d2):
+        os.makedirs(d, exist_ok=True)
+    p1 = os.path.join(d1, 'Dioscuri_1.0.0_how_it_works.pdf')
     with PdfPages(p1) as pdf:
         page_steps(pdf)
         page_reads(pdf)
         page_pooling(pdf)
-    p2 = os.path.join(out, 'Walker_2.2.0_concordance_issue.pdf')
+    p2 = os.path.join(d2, 'Walker_2.2.0_concordance_issue.pdf')
     with PdfPages(p2) as pdf:
         page_issue_reads(pdf)
         page_issue_curve(pdf)

@@ -2,22 +2,22 @@
 """
 How local coverage and allelic imbalance drove the Walker 2.2.0 score: model and real data, as one PDF.
 
-    python3 docs/make_walker_2x_impact.py [--runs DIR] [--signatures TSV] [--cosmic TSV] [--out PDF]
+    python3 docs/scripts/make_walker_2x_impact.py [--runs DIR] [--signatures TSV] [--cosmic TSV] [--out PDF]
 
-Needs matplotlib, numpy and scipy (scipy only for the signature fit on page 5); imports walker.py and
-make_walker_diagrams.py (scoring functions, colours, page helpers).
+Needs matplotlib, numpy and scipy (scipy only for the signature fit on page 5); imports dioscuri.py and
+make_dioscuri_diagrams.py (scoring functions, colours, page helpers).
 
 Data: the Walker side-by-side test on one cell (PQD6GTDBBAE9, 15x; 2026-11-27), default ~/PTATO/walker_side_by_side:
   runs/B_original/Walker/*.walker.txt  A = the Walker 2.2.0 output of old PTATO
   runs/B_legacy/                       B = 2.x formula and read selection, read counting corrected (per-gHet counts)
-  runs/C_model_2x_evidence/            C = 3.0.0 model on the same reads as B
-  runs/D_default/                      D = 3.0.0 as PTATO 2.0 runs it (gHet pairs for the genome tracks; WS classes)
+  runs/C_model_2x_evidence/            C = Dioscuri model on the same reads as B
+  runs/D_default/                      D = Dioscuri as PTATO 2.0 runs it (gHet pairs for the genome tracks; DS classes)
 Pages:
   1 model: the class each version gives a true mutation and a PTA artefact, over local depth and haplotype balance
-  2 along one chromosome: local PTA depth and imbalance, each candidate's reads per haplotype, 2.2.0 vs 3.0.0 scores
+  2 along one chromosome: local PTA depth and imbalance, each candidate's reads per haplotype, 2.2.0 vs Dioscuri scores
   3 per gHet, all candidates: 2.x score vs clean REF reads of the other haplotype, at fixed mutated-haplotype evidence
   4 per candidate, the scores 2.2.0 actually wrote: against the other haplotype's depth and share
-  5 consequence: artefact share (signature fit) of the 2.2.0 calibration sets and of the 3.0.0 WS bands
+  5 consequence: artefact share (signature fit) of the 2.2.0 calibration sets and of the Dioscuri DS bands
 """
 import argparse
 import collections
@@ -27,10 +27,12 @@ import re
 import statistics
 import sys
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.dirname(HERE))
+HERE = os.path.dirname(os.path.abspath(__file__))     # docs/scripts
+DOCS = os.path.dirname(HERE)                          # docs
+ROOT = os.path.dirname(DOCS)                          # the repo (dioscuri.py)
+sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
-os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('TMPDIR', '/tmp'), 'walker_mpl'))
+os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('TMPDIR', '/tmp'), 'dioscuri_mpl'))
 
 import numpy as np  # noqa: E402
 import matplotlib.pyplot as plt  # noqa: E402
@@ -38,9 +40,9 @@ from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 from matplotlib.colors import ListedColormap  # noqa: E402
 from matplotlib.patches import ConnectionPatch, Patch  # noqa: E402
 
-import walker  # noqa: E402
-import make_walker_diagrams as mwd  # noqa: E402
-from make_walker_diagrams import (INK, INK2, GRID, MUT_EDGE, OTH_EDGE, CLS, title, footer,  # noqa: E402
+import dioscuri  # noqa: E402
+import make_dioscuri_diagrams as mwd  # noqa: E402
+from make_dioscuri_diagrams import (INK, INK2, GRID, MUT_EDGE, OTH_EDGE, CLS, title, footer,  # noqa: E402
                                   OLD_TRUE, OLD_FALSE, SUPPORTED, CONTRADICTED)
 
 CLEAN, DISC = MUT_EDGE, '#8e44ad'     # mutated haplotype clean (blue) / with REF fragments (purple, artefact-like)
@@ -55,7 +57,7 @@ def key_of(chrom, pos, ref, alt):
 
 
 def load_v3(path):
-    """Walker 3.0.0 txt -> {key: row}; row['ghet_list'] = [(gpos, Ra, Rr, Aa, Ar, o, score or None)]."""
+    """Dioscuri txt -> {key: row}; row['ghet_list'] = [(gpos, Ra, Rr, Aa, Ar, o, score or None)]."""
     out, header = {}, None
     with open(path) as f:
         for line in f:
@@ -161,7 +163,7 @@ def page_model(pdf):
              ('PTA artefact on half of its haplotype\'s copies', lambda m: (m / 2, m / 2)),
              ('PTA artefact on three quarters of its haplotype\'s copies', lambda m: (0.75 * m, 0.25 * m))]
     versions = [('Walker 2.2.0', mwd.ws_old, OLD_TRUE, OLD_FALSE),
-                ('Walker 3.0.0', mwd.ws_new, SUPPORTED, CONTRADICTED)]
+                ('Dioscuri', mwd.ws_new, SUPPORTED, CONTRADICTED)]
     for col, (ver, _, _, _) in enumerate(versions):
         fig.text(0.07 + col * 0.36, 0.865, ver, fontsize=13, weight='bold', color=INK)
     ph, top0, step = 0.2, 0.62, 0.265
@@ -197,10 +199,10 @@ def page_model(pdf):
                         color=INK, va='center', arrowprops=dict(arrowstyle='-', color=INK2, lw=0.6))
     # class legend, per version
     fig.text(0.79, 0.82, 'Classes', fontsize=10.5, weight='bold', color=INK)
-    for i, (lab, c) in enumerate([('2.2.0: "true" set (WS >= %g)\n3.0.0: supported (WS >= %g)' % (OLD_TRUE, SUPPORTED),
+    for i, (lab, c) in enumerate([('2.2.0: "true" set (WS >= %g)\nDioscuri: supported (DS >= %g)' % (OLD_TRUE, SUPPORTED),
                                    'supported'),
                                   ('in between', 'intermediate'),
-                                  ('2.2.0: "false" set (WS < %g)\n3.0.0: contradicted (WS < %g)' % (OLD_FALSE,
+                                  ('2.2.0: "false" set (WS < %g)\nDioscuri: contradicted (DS < %g)' % (OLD_FALSE,
                                                                                                     CONTRADICTED),
                                    'contradicted')]):
         y = 0.77 - i * 0.06
@@ -213,16 +215,16 @@ def page_model(pdf):
              '2.2.0, artefacts: the more PTA amplified the\nother haplotype, the more likely the artefact\n'
              'lands in the "true" set. An artefact on three\nquarters of its copies needs only ~60% of the\n'
              'reads on the other haplotype.\n\n'
-             '3.0.0: only the mutated haplotype counts. Both\nartefacts are contradicted wherever REF\n'
+             'Dioscuri: only the mutated haplotype counts. Both\nartefacts are contradicted wherever REF\n'
              'fragments show up on their haplotype; the true\nmutation needs about 4 clean fragments on its\n'
              'own haplotype, wherever the rest of the depth is.',
              fontsize=9, color=INK, va='top', linespacing=1.4)
-    fig.text(0.79, 0.105, 'Note: 3.0.0 "supported" is drawn at WS >= %g, the\ncurrent (provisional) setting. Page 5 '
+    fig.text(0.79, 0.105, 'Note: Dioscuri "supported" is drawn at DS >= %g, the\ncurrent (provisional) setting. Page 5 '
                           'suggests that\non this cell only WS >= 20 (about 7+ clean fragments)\nlooks like true '
                           'mutations.' % SUPPORTED, fontsize=8.5, color='#b03a2e', va='top', linespacing=1.4)
-    footer(fig, '2.2.0: walker.ws_legacy, base quality 37 at both sites (74 per read); 3.0.0: walker.ws_haplotype, '
+    footer(fig, '2.2.0: dioscuri.ws_legacy, base quality 37 at both sites (74 per read); Dioscuri: dioscuri.ds_haplotype, '
                 'ε = %g, artefact fraction φ = 0.5. Thresholds: ptatoCutoff.R defaults for 2.2.0, '
-                'thresholds.ini for 3.0.0 (provisional).' % mwd.EPS)
+                'thresholds.ini for Dioscuri (provisional).' % mwd.EPS)
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -318,7 +320,7 @@ def page_chromosome(pdf, chrom, A, C, pairs):
     a_ws = np.array([lws(A[k]) for k in keys])
     c_ws = np.array([lws(C[k]['ws']) for k in keys])
     for row, (vals, hi, lo, lab) in enumerate([(a_ws, OLD_TRUE, OLD_FALSE, 'Walker 2.2.0 WS\n(as written by PTATO 1)'),
-                                               (c_ws, SUPPORTED, CONTRADICTED, 'Walker 3.0.0 WS\n(same reads)')]):
+                                               (c_ws, SUPPORTED, CONTRADICTED, 'Dioscuri DS\n(same reads)')]):
         ax = fig.add_axes([0.07, 0.25 - row * 0.125, 0.86, 0.105])
         top = max(vals.max() * 1.1, lws(hi) * 1.15)
         ax.axhspan(lws(hi), top, color=CLS['supported'], alpha=0.45, lw=0)
@@ -352,7 +354,7 @@ def page_chromosome(pdf, chrom, A, C, pairs):
 
 # ------------------------------------------------------------------------------------ page 3: per gHet, real data
 def ghet_rows(B, C):
-    """Per gHet with >= 1 ALT read: (mutated ALT, mutated REF, other REF, 2.x score, 3.0.0 score)."""
+    """Per gHet with >= 1 ALT read: (mutated ALT, mutated REF, other REF, 2.x score, Dioscuri score)."""
     out = []
     for k, b in B.items():
         c = C.get(k)
@@ -362,14 +364,14 @@ def ghet_rows(B, C):
         for pos, ra, rr, aa, ar, o, s in b['ghet_list']:
             if ra + aa == 0 or s is None or pos not in cg or cg[pos][6] is None:   # incl. gHets that failed QC
                 continue
-            (ma, mr), (oa, orf) = walker.mutated_haplotype(ra, rr, aa, ar)
+            (ma, mr), (oa, orf) = dioscuri.mutated_haplotype(ra, rr, aa, ar)
             out.append((ma, mr, orf, s, cg[pos][6]))
     return out
 
 
 def page_ghets(pdf, rows):
     fig = plt.figure(figsize=(16.5, 10.2))
-    title(fig, 'Real data, per gHet: the 2.x score rose with reads of the other haplotype; 3.0.0 did not',
+    title(fig, 'Real data, per gHet: the 2.x score rose with reads of the other haplotype; Dioscuri did not',
           'All candidates of PQD6GTDBBAE9 with a linked gHet. Columns: ALT reads on the mutated haplotype. Points: '
           'one gHet. x: clean REF reads of the other haplotype.')
     groups = [(1, '1 ALT read'), (2, '2 ALT reads'), (3, '3 ALT reads'), (4, '4 or more ALT reads')]
@@ -378,7 +380,7 @@ def page_ghets(pdf, rows):
     for col, (a, lab) in enumerate(groups):
         sel = [r for r in rows if (r[0] == a if a < 4 else r[0] >= 4)]
         for row, (si, name, hi, lo) in enumerate([(3, 'Walker 2.x score', OLD_TRUE, OLD_FALSE),
-                                                  (4, 'Walker 3.0.0 model', SUPPORTED, CONTRADICTED)]):
+                                                  (4, 'Dioscuri model', SUPPORTED, CONTRADICTED)]):
             ax = fig.add_axes([0.07 + col * 0.225, 0.5 - row * 0.38, 0.19, 0.3])
             top = 4.3 if row == 0 else 2.0
             ax.axhspan(lws(hi), top, color=CLS['supported'], alpha=0.45, lw=0)
@@ -399,7 +401,7 @@ def page_ghets(pdf, rows):
                 ax.plot(med_x, med_y, color=colr, lw=2, zorder=3)
             if row == 0:          # the 2.x formula for a clean mutated haplotype, base quality 40 at both sites
                 xs = np.arange(0, xmax + 1)
-                ax.plot(xs, [lws(walker.ws_legacy((a + o) * BQ40, 0)) for o in xs], color=INK2, lw=1, ls='--',
+                ax.plot(xs, [lws(dioscuri.ws_legacy((a + o) * BQ40, 0)) for o in xs], color=INK2, lw=1, ls='--',
                         zorder=4)
             ax.set_xlim(-0.6, xmax + 0.6)
             ax.set_ylim(0, top)
@@ -419,8 +421,8 @@ def page_ghets(pdf, rows):
     fig.text(0.63, 0.86, '2.x formula, clean reads, base quality 40 at both sites', fontsize=9, color=INK,
              va='center')
     footer(fig, 'Counts and 2.x scores: run B (2.2.0 formula and read selection; reproduces 464 of 465 2.2.0 scores '
-                'from 2.2.0\'s own read lists, with reads counted once). 3.0.0: run C, same reads, ε per cell, no '
-                'pooling. Median lines where >= 3 gHets. Shaded: 2.2.0 "true"/"false" sets, 3.0.0 '
+                'from 2.2.0\'s own read lists, with reads counted once). Dioscuri: run C, same reads, ε per cell, no '
+                'pooling. Median lines where >= 3 gHets. Shaded: 2.2.0 "true"/"false" sets, Dioscuri '
                 'supported/contradicted.')
     pdf.savefig(fig)
     plt.close(fig)
@@ -540,11 +542,11 @@ def page_signatures(pdf, A, D, chans, sigs, cosmic, art_name):
                         ('WS >= 1000\n"true" set', OLD_TRUE, float('inf'))):
         groups.append(('2.2.0', lab, [ctx[k] for k, w in A.items() if k in ctx and lo <= w < hi]))
     for lab, lo, hi in (('< 1', 0, 1), ('1 - 3', 1, 3), ('3 - 10', 3, 10), ('10 - 20', 10, 20), ('>= 20', 20, 1e18)):
-        groups.append(('3.0.0', lab, [ctx[k] for k, r in D.items() if k in ctx and r['ws'] is not None
+        groups.append(('Dioscuri', lab, [ctx[k] for k, r in D.items() if k in ctx and r['ws'] is not None
                                       and lo <= r['ws'] < hi]))
-    groups.append(('3.0.0', 'unscored', [ctx[k] for k, r in D.items() if k in ctx and r['ws'] is None]))
+    groups.append(('Dioscuri', 'unscored', [ctx[k] for k, r in D.items() if k in ctx and r['ws'] is None]))
     fig = plt.figure(figsize=(16.5, 10.2))
-    title(fig, 'Consequence: the 2.2.0 "true" set was mostly artefact-like - and so is 3.0.0 below WS ~20',
+    title(fig, 'Consequence: the 2.2.0 "true" set was mostly artefact-like - and so is Dioscuri below DS ~20',
           'Share of the mutation profile explained by the PTA artefact signature (%s) rather than by the signatures '
           'used for this dataset (%s). Bars: estimate; whiskers: bootstrap 90%%.' % (art_name, ', '.join(TRUE_SET)))
     ax = fig.add_axes([0.07, 0.24, 0.6, 0.56])
@@ -554,7 +556,7 @@ def page_signatures(pdf, A, D, chans, sigs, cosmic, art_name):
         if not rows:
             continue
         if prev is not None and ver != prev:
-            x += 0.8                      # gap between the 2.2.0 and the 3.0.0 groups
+            x += 0.8                      # gap between the 2.2.0 and the Dioscuri groups
         prev = ver
         est, lo, hi = artefact_share(rows, chans, art, true_sigs)
         print('signature share %s %s: n=%d %.2f (%.2f-%.2f)' % (ver, lab.replace(chr(10), ' '), len(rows), est, lo, hi))
@@ -571,9 +573,9 @@ def page_signatures(pdf, A, D, chans, sigs, cosmic, art_name):
     ax.set_ylabel('artefact share of the profile', fontsize=9.5, color=INK)
     style(ax)
     ax.text(1, 1.1, 'Walker 2.2.0 classes (old PTATO)', fontsize=9.5, weight='bold', color='#7a7a7a', ha='center')
-    ax.text(6.3, 1.1, 'Walker 3.0.0 WS bands (run D)', fontsize=9.5, weight='bold', color=MUT_EDGE, ha='center')
-    # profiles of the 2.2.0 "true" set and the 3.0.0 WS >= 20 band
-    pr = [('2.2.0 "true" set (WS >= 1000)', groups[2][2]), ('3.0.0, WS >= 20', groups[7][2])]
+    ax.text(6.3, 1.1, 'Dioscuri DS bands (run D)', fontsize=9.5, weight='bold', color=MUT_EDGE, ha='center')
+    # profiles of the 2.2.0 "true" set and the Dioscuri DS >= 20 band
+    pr = [('2.2.0 "true" set (WS >= 1000)', groups[2][2]), ('Dioscuri, DS >= 20', groups[7][2])]
     cols96 = ['#1ebff0', '#050708', '#e62725', '#cbcacb', '#a1cf64', '#edc8c5']
     for i, (lab, rows) in enumerate(pr):
         a2 = fig.add_axes([0.72, 0.56 - i * 0.3, 0.25, 0.22])
@@ -589,7 +591,7 @@ def page_signatures(pdf, A, D, chans, sigs, cosmic, art_name):
         a2.set_title('%s, n = %d' % (lab, len(rows)), fontsize=9.5, color=INK, loc='left')
         style(a2)
     fig.text(0.07, 0.085,
-             'Reading: below WS ~20 the 3.0.0 bands are about as artefact-like as the 2.2.0 "true" set, because with '
+             'Reading: below DS ~20 the Dioscuri bands are about as artefact-like as the 2.2.0 "true" set, because with '
              'φ = 0.5 and equal priors 4 clean fragments\nalready give WS 10, while artefacts that sit on most of '
              'their haplotype\'s copies are common in PTA. Only WS >= 20 (about 7+ clean fragments) is clearly less '
              'artefact-like.', fontsize=9.5, color=INK, linespacing=1.5)
@@ -611,7 +613,7 @@ def main():
                     help='TSV with the true-mutation signatures (TRUE_SET columns)')
     ap.add_argument('--artefact-signature', default='PTA_f_proposed')
     ap.add_argument('--chrom', default=None, help='chromosome for page 2 (default: the one with most candidates)')
-    ap.add_argument('--out', default=os.path.join(HERE, 'Walker_2.2.0_coverage_imbalance.pdf'))
+    ap.add_argument('--out', default=os.path.join(DOCS, 'walker_2.2.0', 'Walker_2.2.0_coverage_imbalance.pdf'))
     a = ap.parse_args()
 
     old = a.old_txt
