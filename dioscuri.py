@@ -2237,7 +2237,20 @@ def write_qc_tsv(cfg, metrics):
                 out.write('%s\t%s\t%s\n' % (cell, k, fmt(v)))
 
 
-QC_INK, QC_INK2, QC_GRID = '#1f1f1f', '#5c5c5c', '#dddddd'
+QC_INK, QC_INK2, QC_GRID = '#000000', '#000000', '#dddddd'      # all text black
+# publication-style axes for every Dioscuri figure (QC report and docs/scripts): dark, slightly heavier axis lines
+AXIS_INK, AXIS_LW = '#000000', 1.3
+PLOT_RC = {'axes.linewidth': 1.3, 'axes.edgecolor': '#000000', 'xtick.major.width': 1.3, 'ytick.major.width': 1.3, 'xtick.minor.width': 0.8, 'ytick.minor.width': 0.8, 'xtick.major.size': 4, 'ytick.major.size': 4, 'xtick.color': '#000000', 'ytick.color': '#000000'}
+
+
+def axis_style(ax):
+    """Left / bottom axis lines and ticks in the shared publication style (top / right hidden)."""
+    for s in ('top', 'right'):
+        ax.spines[s].set_visible(False)
+    for s in ('left', 'bottom'):
+        ax.spines[s].set_color(AXIS_INK)
+        ax.spines[s].set_linewidth(AXIS_LW)
+    ax.tick_params(color=AXIS_INK, width=AXIS_LW, length=4)
 QC_COL = {'SNV': '#1f6fb2', 'indel': '#d95f02', 'model': '#1b9e77', 'single': '#7f7f7f', 'fixed': '#b0b0b0',
           'mate': '#e7298a', 'qc': '#e08214', 'excluded': '#bdbdbd'}
 CLASS_COL = {'contradicted': '#c0392b', 'intermediate': '#e0a100', 'supported': '#2e8b57', 'unscored': '#9e9e9e'}
@@ -2253,11 +2266,8 @@ def _qc_style(ax, grid='y'):
     if grid:
         ax.grid(axis=grid, color=QC_GRID, lw=0.6)
     ax.set_axisbelow(True)
-    for s in ('top', 'right'):
-        ax.spines[s].set_visible(False)
-    for s in ('left', 'bottom'):
-        ax.spines[s].set_color('#9e9e9e')
-    ax.tick_params(colors=QC_INK2, labelsize=7.5)
+    axis_style(ax)
+    ax.tick_params(labelcolor=QC_INK2, labelsize=7.5)
     ax.xaxis.label.set_color(QC_INK)
     ax.yaxis.label.set_color(QC_INK)
     ax.xaxis.label.set_size(8.5)
@@ -2459,7 +2469,7 @@ def qc_page_overview(pdf, plt, cfg, cell, m, eps, rows, pair_rows, burden_cell, 
     # right: calibration by depth, then the warnings
     ax = fig.add_axes([0.66, 0.56, 0.3, 0.3])
     cal = noise_calibration(pair_rows, cfg, nz, 'depth', QC_MIN_BIN)
-    _calibration_axes(ax, cal, nz, cfg, 'fragments linking the gHet pair')
+    _calibration_axes(ax, cal, nz, cfg, 'Fragments linking the gHet pair')
     ax.set_title('Discordance by depth: observed vs model', fontsize=9, color=QC_INK, loc='left')
     warns = qc_warnings(cfg, m, eps, burden_cell, ps)
     fig.text(0.62, 0.43, 'Warnings' if warns else 'Warnings: none', fontsize=10.5, weight='bold', va='top',
@@ -2490,7 +2500,7 @@ def _calibration_axes(ax, cal, nz, cfg, xlabel, log_x=False):
     top = max(max(c[7] for c in cal), nz['eps_single']) * 1.12
     ax.set_ylim(0, top)
     ax.set_xlabel(xlabel)
-    ax.set_ylabel('discordant fragments per fragment')
+    ax.set_ylabel('Discordant fragments per fragment')
     ax.legend(fontsize=6.5, frameon=False, loc='center left')
     _qc_style(ax)
 
@@ -2521,17 +2531,17 @@ def qc_page_noise(pdf, plt, cfg, cell, eps, pair_rows):
         ax.legend(fontsize=7, frameon=False)
     else:
         _qc_empty(ax, 'no gHet pairs with >= %d fragments' % cfg['epsilon_min_fragments'])
-    ax.set_xlabel('minor-combination fraction per gHet pair')
-    ax.set_ylabel('pairs')
+    ax.set_xlabel('Minor-combination fraction per gHet pair')
+    ax.set_ylabel('Pairs')
     _qc_style(ax)
     ax.set_title('Pairs by discordance', fontsize=9, color=QC_INK, loc='left')
     ax = fig.add_axes([0.56, 0.53, 0.38, 0.32])
     _calibration_axes(ax, noise_calibration(pair_rows, cfg, nz, 'depth', QC_MIN_BIN), nz, cfg,
-                      'fragments linking the pair (depth)')
+                      'Fragments linking the pair (depth)')
     ax.set_title('Discordance by depth (pairs after gHet QC)', fontsize=9, color=QC_INK, loc='left')
     ax = fig.add_axes([0.06, 0.1, 0.38, 0.32])
     _calibration_axes(ax, noise_calibration(pair_rows, cfg, nz, 'distance', QC_MIN_BIN), nz, cfg,
-                      'distance between the gHets (bp)')
+                      'Distance between the gHets (bp)')
     ax.set_title('Discordance by distance (pairs after gHet QC)', fontsize=9, color=QC_INK, loc='left')
     ax = fig.add_axes([0.56, 0.1, 0.38, 0.32])
     if nz['model'] == 'mixture':
@@ -2545,8 +2555,8 @@ def qc_page_noise(pdf, plt, cfg, cell, eps, pair_rows):
                 color=QC_INK2, va='top')
         ax.set_ylim(0, 1)
         ax.legend(fontsize=7, frameon=False, title='link distance', title_fontsize=7)
-        ax.set_xlabel('fragments at the locus (depth)')
-        ax.set_ylabel('share of noisy loci w')
+        ax.set_xlabel('Fragments at the locus (depth)')
+        ax.set_ylabel('Share of noisy loci w')
         _qc_style(ax)
         ax.set_title('Fitted share of noisy loci (discordance q = %s there)' % fmt(nz['q'], 3), fontsize=9,
                      color=QC_INK, loc='left')
@@ -2603,7 +2613,7 @@ def qc_page_impact(pdf, plt, cfg, cell, eps, scored):
     ax.set_xticks(range(3))
     ax.set_xticklabels(classes, fontsize=8)
     ax.tick_params(axis='x', pad=12)
-    ax.set_ylabel('variants')
+    ax.set_ylabel('Variants')
     _qc_style(ax)
     ax.set_title('Class counts: fixed / single / noise model (light to dark)', fontsize=9, color=QC_INK, loc='left')
     # score curves at a shallow and a deep locus
@@ -2640,7 +2650,7 @@ def qc_page_impact(pdf, plt, cfg, cell, eps, scored):
         _ds_axis(ax, top, 'y')
     else:
         _qc_empty(ax, 'no variants scored with the noise model')
-    ax.set_xlabel('informative fragments')
+    ax.set_xlabel('Informative fragments')
     ax.set_ylabel('DS, noise model')
     _qc_style(ax, None)
     ax.set_title('DS vs depth', fontsize=9, color=QC_INK, loc='left')
@@ -2666,7 +2676,7 @@ def qc_page_scores(pdf, plt, cfg, cell, scored):
     else:
         _qc_empty(ax, 'no scored variants')
     ax.set_xlabel('DS (log scale)')
-    ax.set_ylabel('variants')
+    ax.set_ylabel('Variants')
     _qc_style(ax)
     ax = fig.add_axes([0.56, 0.53, 0.38, 0.32])
     sel = [r for r in scored if r['vaf'] is not None]
@@ -2695,7 +2705,7 @@ def qc_page_scores(pdf, plt, cfg, cell, scored):
         _ds_axis(ax, top, 'y')
     else:
         _qc_empty(ax, 'no scored variants')
-    ax.set_xlabel('informative fragments')
+    ax.set_xlabel('Informative fragments')
     ax.set_ylabel('DS')
     _qc_style(ax, None)
     ax = fig.add_axes([0.56, 0.1, 0.38, 0.32])
@@ -2709,8 +2719,8 @@ def qc_page_scores(pdf, plt, cfg, cell, scored):
         ax.set_xlim(-0.01, 0.52)
     else:
         _qc_empty(ax, 'no variants with >= 3 informative fragments')
-    ax.set_xlabel('discordant fraction per variant (REF / all fragments on the mutated haplotype; >= 3 fragments)')
-    ax.set_ylabel('variants')
+    ax.set_xlabel('Discordant fraction per variant (REF / all fragments on the mutated haplotype; >= 3 fragments)')
+    ax.set_ylabel('Variants')
     _qc_style(ax)
     _qc_footer(fig, 'Dotted lines: LiRA\'s expectations for a true mutation (0), an early-amplification artefact (0.25) '
                     'and a lesion-derived artefact (0.5).')
@@ -2740,8 +2750,8 @@ def qc_page_informativeness(pdf, plt, cfg, cell, rows, scored, qc_rows_cell):
         ax.legend(fontsize=7, frameon=False, loc='center right')
     else:
         _qc_empty(ax, 'no eligible variants')
-    ax.set_xlabel('distance to the nearest gHet (bp)')
-    ax.set_ylabel('fraction of eligible variants')
+    ax.set_xlabel('Distance to the nearest gHet (bp)')
+    ax.set_ylabel('Fraction of eligible variants')
     _qc_style(ax)
     ax = fig.add_axes([0.56, 0.53, 0.38, 0.32])
     if scored:
@@ -2754,8 +2764,8 @@ def qc_page_informativeness(pdf, plt, cfg, cell, rows, scored, qc_rows_cell):
         ax.legend(fontsize=7, frameon=False)
     else:
         _qc_empty(ax, 'no scored variants')
-    ax.set_xlabel('informative fragments per scored variant (40 = 40+)')
-    ax.set_ylabel('variants')
+    ax.set_xlabel('Informative fragments per scored variant (40 = 40+)')
+    ax.set_ylabel('Variants')
     _qc_style(ax)
     ax = fig.add_axes([0.06, 0.1, 0.38, 0.32])
     per_chrom = collections.OrderedDict()
@@ -2772,7 +2782,7 @@ def qc_page_informativeness(pdf, plt, cfg, cell, rows, scored, qc_rows_cell):
         ax.legend(fontsize=7, frameon=False)
     else:
         _qc_empty(ax, 'no eligible variants')
-    ax.set_ylabel('variants')
+    ax.set_ylabel('Variants')
     _qc_style(ax)
     ax = fig.add_axes([0.56, 0.1, 0.38, 0.32])
     if scored:
@@ -2785,8 +2795,8 @@ def qc_page_informativeness(pdf, plt, cfg, cell, rows, scored, qc_rows_cell):
                 fontsize=7.5, color=QC_INK2)
     else:
         _qc_empty(ax, 'no scored variants')
-    ax.set_xlabel('informative gHets per scored variant')
-    ax.set_ylabel('variants')
+    ax.set_xlabel('Informative gHets per scored variant')
+    ax.set_ylabel('Variants')
     _qc_style(ax)
     _qc_footer(fig, 'Distance bins with fewer than %d variants are not shown.' % QC_MIN_VARIANTS_BIN)
     pdf.savefig(fig)
@@ -2813,7 +2823,7 @@ def qc_page_profiles(pdf, plt, cfg, cell, ps):
         ax.set_xlim(-0.6, 95.6)
         ax.set_ylim(0, ymax)
         ax.set_xticks([])
-        ax.set_ylabel('fraction')
+        ax.set_ylabel('Fraction')
         ax.text(0.005, 0.95, '%s, n = %d' % (labels[cls], ps['n'][cls]), transform=ax.transAxes, fontsize=8,
                 va='top', color=QC_INK)
         _qc_style(ax)
@@ -2966,8 +2976,8 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
                label='indel (%d)' % ind['n_fit'])
     ax.axvline(cfg['artefact_fraction'], color=QC_INK2, ls='--', lw=1, label='phi in DS (%g)' % cfg['artefact_fraction'])
     ax.set_xlim(0, 1)
-    ax.set_xlabel('artefact fraction phi (share of the haplotype\'s copies with ALT)')
-    ax.set_ylabel('share of artefacts')
+    ax.set_xlabel('Artefact fraction phi (share of the haplotype\'s copies with ALT)')
+    ax.set_ylabel('Share of artefacts')
     ax.legend(fontsize=7, frameon=False, loc='upper right')
     _qc_style(ax)
     ax.set_title('A. Learned phi distribution', fontsize=9.5, color=QC_INK, loc='left', weight='bold')
@@ -2981,7 +2991,7 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
         ax.axvline(m['SNV_fdr_threshold'], color=QC_INK, ls=':', lw=1)
     ax.set_yscale('log')
     ax.set_xlabel('P_artefact')
-    ax.set_ylabel('candidate SNVs')
+    ax.set_ylabel('Candidate SNVs')
     ax.legend(fontsize=7, frameon=False, loc='upper left')
     _qc_style(ax)
     ax.set_title('B. Posterior by class', fontsize=9.5, color=QC_INK, loc='left', weight='bold')
@@ -3009,8 +3019,8 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
                         fontsize=7, ha='right')
         ax.set_xscale('log')
         ax.set_ylim(0, 1)
-    ax.set_xlabel('calls (candidates ranked by P_artefact)')
-    ax.set_ylabel('expected false discovery rate')
+    ax.set_xlabel('Calls (candidates ranked by P_artefact)')
+    ax.set_ylabel('Expected false discovery rate')
     _qc_style(ax)
     ax.set_title('C. Expected FDR (model-based)', fontsize=9.5, color=QC_INK, loc='left', weight='bold')
     # D: signature check
@@ -3038,7 +3048,7 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
     else:
         _qc_empty(ax, 'no signature check (--signature-check and --reference)')
     ax.set_xlabel('P_artefact band')
-    ax.set_ylabel('artefact share')
+    ax.set_ylabel('Artefact share')
     _qc_style(ax)
     ax.set_title('D. Model vs signatures', fontsize=9.5, color=QC_INK, loc='left', weight='bold')
     gain = snv['loglik'] - snv['loglik_phi05']
@@ -3132,7 +3142,7 @@ def qc_page_burden(pdf, plt, cfg, cell, b):
         ax.legend(fontsize=7, frameon=True, framealpha=0.9, edgecolor='none', loc='lower left')
     else:
         _qc_empty(ax, 'no power (no linked positions in the sampled blocks)')
-    ax.set_xlabel('composite coverage c (fragments on the mutated haplotype)')
+    ax.set_xlabel('Composite coverage c (fragments on the mutated haplotype)')
     ax.set_ylabel('SNVs per Gbp (haploid)')
     _qc_style(ax)
     lines = ['Headline (autosomal SNVs per diploid genome)',
@@ -3174,6 +3184,7 @@ def write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res, burden=None):
     import matplotlib
     matplotlib.use('Agg')
     matplotlib.rcParams['pdf.fonttype'] = 42
+    matplotlib.rcParams.update(PLOT_RC)
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
 
@@ -3233,6 +3244,9 @@ def main(argv=None):
             sys.exit('dioscuri: signatures file %s not found' % args.signatures)
         signatures = load_signatures(args.signatures, args.signatures_exclude)
     cnv = load_cnv_table(args.cnv_table, cells) if args.cnv_table else {}
+    if not args.cnv_table:
+        sys.stderr.write('dioscuri: warning: no --cnv-table. If a cell carries copy-number changes or LOH, give them: '
+                         'otherwise they bias the artefact model, the classes and the burden of the whole cell.\n')
     signature_check = None
     if args.signature_check:
         names = [x.strip() for x in args.signature_check.split(',')]

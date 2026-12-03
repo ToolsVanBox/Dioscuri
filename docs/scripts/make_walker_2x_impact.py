@@ -41,6 +41,7 @@ from matplotlib.colors import ListedColormap  # noqa: E402
 from matplotlib.patches import ConnectionPatch, Patch  # noqa: E402
 
 import dioscuri  # noqa: E402
+plt.rcParams.update(dioscuri.PLOT_RC)                 # shared publication-style axes
 import make_dioscuri_diagrams as mwd  # noqa: E402
 from make_dioscuri_diagrams import (INK, INK2, GRID, MUT_EDGE, OTH_EDGE, CLS, title, footer,  # noqa: E402
                                   OLD_TRUE, OLD_FALSE, SUPPORTED, CONTRADICTED)
@@ -126,11 +127,8 @@ def style(ax, grid_axis='y'):
     if grid_axis:
         ax.grid(axis=grid_axis, color=GRID, lw=0.6)
     ax.set_axisbelow(True)
-    for s in ('top', 'right'):
-        ax.spines[s].set_visible(False)
-    for s in ('left', 'bottom'):
-        ax.spines[s].set_color('#9e9e9e')
-    ax.tick_params(colors=INK2, labelsize=8.5)
+    dioscuri.axis_style(ax)
+    ax.tick_params(labelcolor=INK2, labelsize=8.5)
 
 
 def ws_ticks(ax, top, axis='y'):
@@ -188,18 +186,18 @@ def page_model(pdf):
             ax.set_yticks([0.1, 0.3, 0.5, 0.7, 0.9])
             style(ax, None)
             if col == 0:
-                ax.set_ylabel('share on the\nmutated haplotype', fontsize=9, color=INK)
+                ax.set_ylabel('Share on the\nmutated haplotype', fontsize=9, color=INK)
             if row == len(sites) - 1:
-                ax.set_xlabel('linked fragments at the site (both haplotypes)', fontsize=9.5, color=INK)
+                ax.set_xlabel('Linked fragments at the site (both haplotypes)', fontsize=9.5, color=INK)
             # worked example: 20 fragments, 30% on the mutated haplotype
             m_alt, m_ref = ev(20 * 0.3)
             ws = f(m_alt, m_ref, 0, 20 * 0.7)
             ax.plot(20, 0.3, 'o', ms=6, color=INK, mec='white', mew=1.2)
-            ax.annotate('20 fragments, 30%%: WS %s' % fmt_ws(ws), xy=(20, 0.3), xytext=(22, 0.24), fontsize=8,
+            ax.annotate('20 fragments, 30%%: %s %s' % ('WS' if '2.2.0' in ver else 'DS', fmt_ws(ws)), xy=(20, 0.3), xytext=(22, 0.24), fontsize=8,
                         color=INK, va='center', arrowprops=dict(arrowstyle='-', color=INK2, lw=0.6))
     # class legend, per version
     fig.text(0.79, 0.82, 'Classes', fontsize=10.5, weight='bold', color=INK)
-    for i, (lab, c) in enumerate([('2.2.0: "true" set (WS >= %g)\nDioscuri: supported (DS >= %g)' % (OLD_TRUE, SUPPORTED),
+    for i, (lab, c) in enumerate([('2.2.0: "true" set (WS >= %g)\nDioscuri: DS >= %g (fixed reference)' % (OLD_TRUE, SUPPORTED),
                                    'supported'),
                                   ('in between', 'intermediate'),
                                   ('2.2.0: "false" set (WS < %g)\nDioscuri: contradicted (DS < %g)' % (OLD_FALSE,
@@ -219,12 +217,15 @@ def page_model(pdf):
              'fragments show up on their haplotype; the true\nmutation needs about 4 clean fragments on its\n'
              'own haplotype, wherever the rest of the depth is.',
              fontsize=9, color=INK, va='top', linespacing=1.4)
-    fig.text(0.79, 0.105, 'Note: Dioscuri "supported" is drawn at DS >= %g, the\ncurrent (provisional) setting. Page 5 '
-                          'suggests that\non this cell only WS >= 20 (about 7+ clean fragments)\nlooks like true '
-                          'mutations.' % SUPPORTED, fontsize=8.5, color='#b03a2e', va='top', linespacing=1.4)
+    fig.text(0.79, 0.21, 'Cut-offs. 2.2.0: WS >= %g / < %g are the "true" /\n"false" labels old PTATO calibrated its '
+                          'PTAprob\ncut-off on. Dioscuri: DS < %g is its contradicted\nclass; DS >= %g (P(artefact) <= 0.1 at '
+                          'equal\npriors) is a fixed reference so that one picture\nserves every cell. Dioscuri 1.0.0 sets '
+                          '"supported"\nper cell (expected FDR <= 0.1); DS >= %g is only\nits fallback without an artefact '
+                          'model.' % (OLD_TRUE, OLD_FALSE, CONTRADICTED, SUPPORTED, SUPPORTED),
+             fontsize=8.3, color=INK, va='top', linespacing=1.35)
     footer(fig, '2.2.0: dioscuri.ws_legacy, base quality 37 at both sites (74 per read); Dioscuri: dioscuri.ds_haplotype, '
-                'ε = %g, artefact fraction φ = 0.5. Thresholds: ptatoCutoff.R defaults for 2.2.0, '
-                'thresholds.ini for Dioscuri (provisional).' % mwd.EPS)
+                'ε = %g, artefact fraction φ = 0.5. Thresholds: ptatoCutoff.R defaults for 2.2.0; Dioscuri as in the note.'
+                % mwd.EPS)
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -280,19 +281,19 @@ def page_chromosome(pdf, chrom, A, C, pairs):
     clen = max(clen, max(xs) if xs else 1)
     ax_d = fig.add_axes([0.07, 0.74, 0.86, 0.1])
     ax_d.plot(xs, depth, color=INK, lw=1.2)
-    ax_d.set_ylabel('fragments per\ngHet pair', fontsize=8.5, color=INK)
+    ax_d.set_ylabel('Fragments per\ngHet pair', fontsize=8.5, color=INK)
     style(ax_d)
     ax_d.set_xlim(0, clen)
     ax_d.tick_params(labelbottom=False)
     ax_i = fig.add_axes([0.07, 0.63, 0.86, 0.09])
     ax_i.plot(xs, excess, color=OTH_EDGE, lw=1.2)
     ax_i.axhline(0, color=INK2, lw=0.6, ls=':')
-    ax_i.set_ylabel('haplotype\nimbalance', fontsize=8.5, color=INK)
+    ax_i.set_ylabel('Haplotype\nimbalance', fontsize=8.5, color=INK)
     ax_i.set_xlim(0, clen)
     finite = [v for v in excess if v == v]
     ax_i.set_ylim(min(finite + [0]) - 0.05, max(finite + [0]) + 0.02)
     style(ax_i)
-    ax_i.set_xlabel('position on chromosome %s (Mb; 2 Mb bins; ticks: candidates)' % chrom, fontsize=8.5,
+    ax_i.set_xlabel('Position on chromosome %s (Mb; 2 Mb bins; ticks: candidates)' % chrom, fontsize=8.5,
                     color=INK2, labelpad=2)
     for k in keys:
         ax_i.plot([k[1] / 1e6] * 2, [0, 0.14], color=INK, lw=0.8, transform=ax_i.get_xaxis_transform())
@@ -308,7 +309,7 @@ def page_chromosome(pdf, chrom, A, C, pairs):
     ax_r.bar(idx, -oth, color=OTH_EDGE, width=0.7, label='other haplotype')
     ax_r.axhline(0, color=INK2, lw=0.6)
     ax_r.set_xlim(-0.7, n - 0.3)
-    ax_r.set_ylabel('reads\n(down: other haplotype)', fontsize=8.5, color=INK)
+    ax_r.set_ylabel('Reads\n(down: other haplotype)', fontsize=8.5, color=INK)
     yl = ax_r.get_ylim()
     ax_r.set_yticks([t for t in ax_r.get_yticks() if yl[0] <= t <= yl[1]])
     ax_r.set_yticklabels(['%d' % abs(t) for t in ax_r.get_yticks()])
@@ -337,7 +338,7 @@ def page_chromosome(pdf, chrom, A, C, pairs):
         ax.set_xticks(idx)
         ax.set_xticklabels(['%.0f' % (k[1] / 1e6) for k in keys] if row == 1 else [], fontsize=6.5, rotation=90)
         if row == 1:
-            ax.set_xlabel('candidate position (Mb)', fontsize=8.5, color=INK2, labelpad=2)
+            ax.set_xlabel('Candidate position (Mb)', fontsize=8.5, color=INK2, labelpad=2)
     legend_handles([('ALT on the mutated haplotype', CLEAN, 'box'), ('REF on the mutated haplotype', DISC, 'box'),
                     ('reads of the other haplotype', OTH_EDGE, 'box'),
                     ('candidate: mutated haplotype clean', CLEAN, 'dot'),
@@ -380,7 +381,7 @@ def page_ghets(pdf, rows):
     for col, (a, lab) in enumerate(groups):
         sel = [r for r in rows if (r[0] == a if a < 4 else r[0] >= 4)]
         for row, (si, name, hi, lo) in enumerate([(3, 'Walker 2.x score', OLD_TRUE, OLD_FALSE),
-                                                  (4, 'Dioscuri model', SUPPORTED, CONTRADICTED)]):
+                                                  (4, 'Dioscuri DS', SUPPORTED, CONTRADICTED)]):
             ax = fig.add_axes([0.07 + col * 0.225, 0.5 - row * 0.38, 0.19, 0.3])
             top = 4.3 if row == 0 else 2.0
             ax.axhspan(lws(hi), top, color=CLS['supported'], alpha=0.45, lw=0)
@@ -411,7 +412,7 @@ def page_ghets(pdf, rows):
                 ax.set_title('%s (n = %d gHets)' % (lab, len(sel)), fontsize=10.5, weight='bold', color=INK,
                              loc='left')
             if col == 0:
-                ax.set_ylabel(name + '\n(WS, log scale)', fontsize=9.5, color=INK)
+                ax.set_ylabel(name + ('\n(WS, log scale)' if row == 0 else '\n(log scale)'), fontsize=9.5, color=INK)
             if row == 1:
                 ax.set_xlabel('REF reads of the other haplotype (%d = %d+)' % (xmax, xmax), fontsize=9, color=INK)
     legend_handles([('mutated haplotype clean (points, median line)', CLEAN, 'dot'),
@@ -422,8 +423,8 @@ def page_ghets(pdf, rows):
              va='center')
     footer(fig, 'Counts and 2.x scores: run B (2.2.0 formula and read selection; reproduces 464 of 465 2.2.0 scores '
                 'from 2.2.0\'s own read lists, with reads counted once). Dioscuri: run C, same reads, ε per cell, no '
-                'pooling. Median lines where >= 3 gHets. Shaded: 2.2.0 "true"/"false" sets, Dioscuri '
-                'supported/contradicted.')
+                'pooling. Median lines where >= 3 gHets.\nShaded: 2.2.0 "true"/"false" sets (WS >= 1000 / < 1); '
+                'Dioscuri DS >= 10 (fixed reference) / DS < 1 (contradicted).')
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -443,8 +444,8 @@ def page_candidates(pdf, A, C):
     rng = np.random.default_rng(3)
     top = max(a_ws.max() * 1.05, 4.2)
     for i, (x, xl) in enumerate([(np.minimum(oth, 30) + rng.uniform(-0.3, 0.3, len(oth)),
-                                  'reads of the other haplotype (30 = 30+)'),
-                                 (share, 'share of linked reads on the other haplotype')]):
+                                  'Reads of the other haplotype (30 = 30+)'),
+                                 (share, 'Share of linked reads on the other haplotype')]):
         ax = fig.add_axes([0.07 + i * 0.31, 0.2, 0.26, 0.58])
         ax.axhspan(lws(OLD_TRUE), top, color=CLS['supported'], alpha=0.45, lw=0)
         ax.axhspan(0, lws(OLD_FALSE), color=CLS['contradicted'], alpha=0.6, lw=0)
@@ -474,8 +475,8 @@ def page_candidates(pdf, A, C):
     ax.set_xticks(range(len(bins)))
     ax.set_xticklabels([b[2] for b in bins])
     ax.set_ylim(0, 1.05)
-    ax.set_xlabel('reads of the other haplotype', fontsize=9.5, color=INK)
-    ax.set_ylabel('share in the 2.2.0 "true" set (WS >= %g)' % OLD_TRUE, fontsize=9.5, color=INK)
+    ax.set_xlabel('Reads of the other haplotype', fontsize=9.5, color=INK)
+    ax.set_ylabel('Share in the 2.2.0 "true" set (WS >= %g)' % OLD_TRUE, fontsize=9.5, color=INK)
     style(ax)
     legend_handles([('mutated haplotype clean', CLEAN, 'dot'),
                     ('REF on the mutated haplotype (artefact-like)', DISC, 'dot')], fig, 0.07, 0.86, step=0.2)
@@ -570,9 +571,9 @@ def page_signatures(pdf, A, D, chans, sigs, cosmic, art_name):
     ax.set_xticks(xs)
     ax.set_xticklabels(lbls, fontsize=8.5)
     ax.set_ylim(0, 1.12)
-    ax.set_ylabel('artefact share of the profile', fontsize=9.5, color=INK)
+    ax.set_ylabel('Artefact share of the profile', fontsize=9.5, color=INK)
     style(ax)
-    ax.text(1, 1.1, 'Walker 2.2.0 classes (old PTATO)', fontsize=9.5, weight='bold', color='#7a7a7a', ha='center')
+    ax.text(1, 1.1, 'Walker 2.2.0 classes (old PTATO)', fontsize=9.5, weight='bold', color=INK, ha='center')
     ax.text(6.3, 1.1, 'Dioscuri DS bands (run D)', fontsize=9.5, weight='bold', color=MUT_EDGE, ha='center')
     # profiles of the 2.2.0 "true" set and the Dioscuri DS >= 20 band
     pr = [('2.2.0 "true" set (WS >= 1000)', groups[2][2]), ('Dioscuri, DS >= 20', groups[7][2])]
@@ -590,11 +591,13 @@ def page_signatures(pdf, A, D, chans, sigs, cosmic, art_name):
         a2.set_xlim(-1, 96)
         a2.set_title('%s, n = %d' % (lab, len(rows)), fontsize=9.5, color=INK, loc='left')
         style(a2)
-    fig.text(0.07, 0.085,
+    fig.text(0.07, 0.1,
              'Reading: below DS ~20 the Dioscuri bands are about as artefact-like as the 2.2.0 "true" set, because with '
-             'φ = 0.5 and equal priors 4 clean fragments\nalready give WS 10, while artefacts that sit on most of '
-             'their haplotype\'s copies are common in PTA. Only WS >= 20 (about 7+ clean fragments) is clearly less '
-             'artefact-like.', fontsize=9.5, color=INK, linespacing=1.5)
+             'φ = 0.5 and equal priors 4 clean fragments\nalready give DS 10, while artefacts that sit on most of '
+             'their haplotype\'s copies are common in PTA. Only DS >= 20 (about 7+ clean fragments) is clearly less '
+             'artefact-like.\nThis finding (fixed DS bands, before the artefact model) led to Dioscuri 1.0.0\'s learned '
+             'artefact model and per-cell FDR classes; see docs/results/Dioscuri_1.0.0_PQD6_8cell_report.pdf.',
+             fontsize=9.5, color=INK, linespacing=1.5)
     footer(fig, 'NNLS fit of each group\'s 96-channel profile to [%s + the dataset signatures]; SBS30 left out '
                 '(cosine 0.89 with PTA_f_proposed). Indicative only (one cell, small groups; depends on the artefact '
                 'signature chosen). SNVs only.' % art_name)

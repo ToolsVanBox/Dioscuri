@@ -104,6 +104,14 @@ haplotype evidence, sparse but decisive. Combining both kinds of evidence could 
 - Metrics: sensitivity at fixed FDR, calibration of P(artefact), scored fraction vs depth, burden accuracy.
 - Venue estimate with 1-3 + truth benchmark + comparisons: Bioinformatics / NAR Genomics & Bioinformatics level.
 
+### Preprint plan (2026-12-03)
+
+- Dataset 1: the 12-cell PQD6 set (4 diagnosis B cells, 4 chemo-relapse blasts, 4 CAR-T-relapse blasts; two
+  relapse clades give a shared-mutation truth set). Copy-number / LOH table supplied per cell.
+- Dataset 2 (one more model dataset): first choice is the dataset used for the PTATO paper (the user is locating
+  it). Other options, in order: PTA cells from clonal expansions with bulk WGS per clone; a second leukaemia with
+  relapse; low-burden public PTA data (e.g. neurons); spike-ins / BAM mixtures as computational controls.
+
 ## 6. Walker 2.2.0 findings to report (communication)
 
 - Conceptual flaw: reads of the haplotype without the variant counted as support -> WS follows depth and allelic

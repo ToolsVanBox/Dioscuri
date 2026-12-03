@@ -32,13 +32,14 @@ from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 from matplotlib.patches import FancyBboxPatch, Rectangle  # noqa: E402
 
 import dioscuri  # noqa: E402
+plt.rcParams.update(dioscuri.PLOT_RC)                 # shared publication-style axes
 
 EPS = 0.005                   # a typical per-cell background discordance
 BQ_READ = 74                  # 2.2.0 weight of one read: base quality 37 at the gHet + 37 at the candidate
 SUPPORTED, CONTRADICTED = 10.0, 1.0            # DS bands used in the cartoons (Dioscuri classes are per cell)
 OLD_TRUE, OLD_FALSE = 1000.0, 1.0              # ptatoCutoff.R defaults used with 2.2.0 (true / false training sets)
 
-INK, INK2, GRID = '#1f1f1f', '#5c5c5c', '#d9d9d9'
+INK, INK2, GRID = '#000000', '#000000', '#d9d9d9'      # all text black
 MUT_FILL, MUT_EDGE = '#b6d5f8', '#257de0'      # mutated haplotype (blue)
 OTH_FILL, OTH_EDGE = '#fcd9c4', '#f47230'      # other haplotype (orange)
 CLS = {'contradicted': '#f4a6a6', 'intermediate': '#fde7a9', 'supported': '#b7e1b0'}
@@ -401,8 +402,9 @@ def page_issue_reads(pdf):
             fontsize=8.5, color=INK2, va='top')
     tag(bx, 68, 26, 'DS = %s\n%s' % (fmt(new), cls_new(new)), CLS[cls_new(new)], fontsize=10.5)
     footer(fig, '2.2.0: dioscuri.ws_legacy (the 2.2.0 bayes_gt / generate_score2 formulas), base quality 37 at both '
-                'sites; Dioscuri: dioscuri.ds_haplotype (DS), ε = %g. 2.2.0 true/false sets: ptatoCutoff.R WS >= %g / WS < %g.'
-           % (EPS, OLD_TRUE, OLD_FALSE))
+                'sites; Dioscuri: dioscuri.ds_haplotype (DS), ε = %g. 2.2.0 true/false sets: ptatoCutoff.R WS >= %g / WS < %g. '
+                'Dioscuri: contradicted = DS < %g; DS >= %g is a fixed reference (its classes are set per cell).'
+           % (EPS, OLD_TRUE, OLD_FALSE, CONTRADICTED, SUPPORTED))
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -418,7 +420,7 @@ def page_issue_curve(pdf):
             ('artefact: 2 ALT, 1 REF on the mutated haplotype', 2, 1, OTH_EDGE, '-')]
     panels = [('Walker 2.2.0', ws_old, OLD_TRUE, OLD_FALSE, '"true" set (WS >= %g)' % OLD_TRUE,
                '"false" set (WS < %g)' % OLD_FALSE),
-              ('Dioscuri 1.0.0', ws_new, SUPPORTED, CONTRADICTED, 'DS >= %g' % SUPPORTED,
+              ('Dioscuri 1.0.0', ws_new, SUPPORTED, CONTRADICTED, 'DS >= %g (fixed reference)' % SUPPORTED,
                'contradicted (DS < %g)' % CONTRADICTED)]
     for i, (name, f, hi, lo, hi_lab, lo_lab) in enumerate(panels):
         ax = fig.add_axes([0.06 + i * 0.48, 0.22, 0.4, 0.58])
@@ -437,16 +439,13 @@ def page_issue_curve(pdf):
         ax.set_xlim(0, 30)
         ax.set_ylim(0, top)
         ax.set_title(name, fontsize=13, weight='bold', color=INK, loc='left', pad=10)
-        ax.set_xlabel('clean REF fragments on the other haplotype', fontsize=10, color=INK)
+        ax.set_xlabel('Clean REF fragments on the other haplotype', fontsize=10, color=INK)
         if i == 0:
             ax.set_ylabel('WS (2.2.0)' if '2.2.0' in name else 'DS', fontsize=10, color=INK)
         ax.grid(axis='y', color=GRID, lw=0.6)
         ax.set_axisbelow(True)
-        for s in ('top', 'right'):
-            ax.spines[s].set_visible(False)
-        for s in ('left', 'bottom'):
-            ax.spines[s].set_color('#9e9e9e')
-        ax.tick_params(colors=INK2, labelsize=9)
+        dioscuri.axis_style(ax)
+        ax.tick_params(labelcolor=INK2, labelsize=9)
     # legend (two series)
     lx = 0.06
     for lab, _, _, col, _ in scen:

@@ -103,7 +103,7 @@ def pdf(path):
     matplotlib.rcParams['pdf.fonttype'] = 42
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
-    ink, ink2, line = '#1f1f1f', '#5c5c5c', '#d9d9d9'
+    ink, ink2, line = '#000000', '#000000', '#d9d9d9'
     col = {'fixed': '#2e8b57', 'done': '#2e8b57', 'planned': '#e0a100', 'pending re-run': '#e0a100',
            'after the re-run': '#e0a100'}
 

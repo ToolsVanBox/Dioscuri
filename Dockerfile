@@ -12,7 +12,8 @@ RUN apt-get update \
 WORKDIR /dioscuri
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY dioscuri.py README.md CHANGELOG.md LICENSE ./
-RUN chmod +x /dioscuri/dioscuri.py && python /dioscuri/dioscuri.py --version
+COPY dioscuri.py dioscuri_batch.py README.md CHANGELOG.md LICENSE ./
+RUN chmod +x /dioscuri/dioscuri.py /dioscuri/dioscuri_batch.py && python /dioscuri/dioscuri.py --version \
+ && python /dioscuri/dioscuri_batch.py --help > /dev/null
 ENV PATH="/dioscuri:${PATH}" \
     MPLCONFIGDIR=/tmp/dioscuri_mpl

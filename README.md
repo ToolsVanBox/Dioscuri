@@ -107,11 +107,21 @@ cell and variant type, so a supported call means the same in a hypermutated blas
 threshold does not (PQD6: DS >= 10 had an expected FDR of 0.03-0.05 in blasts and 0.29-0.45 in B cells). Without a
 fitted artefact model, supported falls back to DS >= `--qc-ds-high` (10).
 
-**Copy number and LOH (`--cnv-table`, optional).** After a gain or copy-neutral LOH a true mutation that arose later
-sits on part of its haplotype's copies and looks like an artefact. With a table of altered regions per cell (TSV:
-`sample, chrom, start, end[, copy_number, loh]`), candidates there are left out of the artefact-model fit and of the FDR
-threshold, and flagged (VCF `DSR`, TXT `cnv`); their class is reported but less reliable. Without a table Dioscuri runs
-as usual; re-run with one if a cell turns out to carry many copy-number changes.
+**Copy number and LOH (`--cnv-table`): required for cells that carry them.** After a gain or copy-neutral LOH a true
+mutation that arose later sits on part of its haplotype's copies and looks like an artefact. With a table of altered
+regions per cell (TSV: `sample, chrom, start, end[, copy_number, loh]`), candidates there are left out of the
+artefact-model fit and of the FDR threshold, and flagged (VCF `DSR`, TXT `cnv`); their class is reported but less
+reliable. Cells without changes need no rows (e.g. healthy B cells).
+
+> **If a cell has copy-number changes or LOH, give them.** Without the table those candidates enter the artefact model
+> as if they were artefact-like, which raises the learned artefact prior for the whole cell, tightens its FDR threshold
+> and moves true mutations genome-wide from supported to intermediate; burdens and signatures built on the classes are
+> then biased. PQD6 relapse blast BA92 (trunk events plus its own 4q deletion with LOH and distal 14q gain): without
+> the table the prior was 0.47 and 64% of its truth-set mutations (shared with other blasts, outside every altered
+> region) were supported; with a table read by eye from the chromosome plots, 0.37 and 85% (other blasts: 0.87-0.98
+> -> 0.90-0.99). Use the most precise source available (the copy-number / BAF caller of the pipeline, e.g. PTATO's,
+> rather than coordinates read off a plot). Dioscuri warns when run without a table; the batch report says for how
+> many cells one was given.
 
 ## Mutation burden (`--burden`)
 
@@ -178,7 +188,7 @@ Contig names must be the same in all inputs (Dioscuri warns when somatic contigs
 | `--artefact-model-min-candidates` | 50 | scored candidates needed to fit a variant type (indels with fewer use the SNV fit) |
 | `--max-fdr` / `--max-call-p` | 0.1 / 0.5 | class *supported*: largest set with expected FDR <= max-fdr, each call P_artefact <= max-call-p |
 | `--purity` | `auto` | admixture per cell (0-0.2) or a fixed value (0 = off) |
-| `--cnv-table` | none | copy-number / LOH regions per cell (see above) |
+| `--cnv-table` | none | copy-number / LOH regions per cell; **required for cells with copy-number changes or LOH** (see above) |
 | `--signature-floor` | none | artefact share the signature fit assigns to true mutations (e.g. 0.17, PQD6 blasts), drawn in the QC report |
 | `--signature-check` | none | `ARTEFACT,TRUE1[,TRUE2...]` columns of `--signatures` (artefact first, then the signatures expected for true mutations, e.g. `PTA_f_proposed,SBS1,SBSblood,SBS18,SBS86,SBS87`): NNLS artefact share per P_artefact band; true signatures with cosine > 0.8 to the artefact (e.g. SBS30) are flagged |
 | `--known-info` | none | INFO key of known population variants (e.g. `GNOMAD_COMMON`): scored, but not candidates in the QC profiles and the burden (PTATO passes it) |
@@ -207,6 +217,31 @@ gHets are biallelic SNVs, heterozygous in the gHet sample.
 | `<prefix>.dioscuri.qc.tsv` (always) | QC metrics per cell (`sample`, `metric`, `value`) |
 | `<prefix>.dioscuri.qc.pdf` (`-f pdf`) | QC report per cell: overview (noise model, classes, burden headline, profile summary, warnings); background discordance (pairs by discordance and QC status, observed vs model by depth and distance, fitted share of noisy loci); impact of the noise model (DS vs single ε, class counts for fixed / single / model, score curves, DS vs depth); learned artefact model (φ distribution, purity, posterior by class, expected FDR vs number of calls, model vs signature share with the floor); Dioscuri scores (distribution, against VAF and fragments, discordant fraction with the LiRA expectations); informativeness; with `--reference` 96-channel profiles by class (shared y-axis); with `--signatures` the reference signatures and their cosine with each class; with `--burden` the rate by composite coverage (headline: pooled rate and p = 0.5 fit; free-p fit as a diagnostic with a warning when it collapses; c without SNVs as upper bounds) |
 
+## Batch report (`dioscuri_batch.py`)
+
+One report for a batch of cells (typically one PTATO run, ~10 cells; several runs can be combined), from the
+per-cell `<cell>.dioscuri.qc.tsv` files; the per-cell reports stay as they are: find the cells to look at, then open
+their own report.
+
+```
+python3 dioscuri_batch.py --dir <folder with the cells' outputs> -o <prefix> [--metadata cells.csv] [--name "batch"]
+python3 dioscuri_batch.py -q A.dioscuri.qc.tsv B.dioscuri.qc.tsv ... -o <prefix>
+```
+
+| File | Content |
+|---|---|
+| `<prefix>.dioscuri.batch.pdf` | overview (medians and ranges per group, flag counts, the cells to look at with reasons); 12 metric panels per group (noise model, phase agreement, scored fraction, artefact prior, mean φ, purity, supported SNVs, contradicted share, P(artefact) threshold, burden, fragments); classes and burden scatter plots; one table row per cell |
+| `<prefix>.dioscuri.batch.tsv` | one row per cell: key metrics, flags, outliers |
+| `<prefix>.dioscuri.batch.metrics.tsv` | every metric of every cell (long format) |
+
+Flags (same rules as the per-cell warnings): `ADMIX` (purity >= 0.03), `NOISE` (noise model fell back), `PHASE`
+(phase agreement < 95%), `GHETQC` (> 5% of usable gHet pairs failed QC), `MODEL` (no SNV artefact model), `NOSCORE`
+(no SNV scored), `SUPART` (supported profile resembles the contradicted one), `OUTLIER` (robust z > 3.5, >= 5 cells:
+technical metrics - epsilon, q, scored fraction, fragments - within the group or else the batch; biological metrics -
+artefact prior, supported SNVs, burden - only within metadata groups of >= 5 cells, because B cells and blasts differ
+by nature). Up to 20 cells, every point in the scatter plots is labelled. `--metadata`: CSV / TSV with a `sample` column, optional group (`group`, `Cell-type` or
+`--group-column`) and `batch` columns. Groups matter: compare like with like (B cells and blasts differ a lot).
+
 ## Tests
 
 ```
@@ -218,7 +253,7 @@ symmetry, artefacts, mate-only linkage, overlapping mates, supplementary alignme
 boundaries, MAPQ-0 reads and the ε estimate, and check that 1 and n threads give identical output. If the PyVCF API is
 installed (`pip install PyVCF3`), they also check that Dioscuri with all 2.x switches reproduces Walker 2.2.0 where
 2.2.0 had no bug. Model tests: noise-mixture and artefact-model EM recover simulated parameters, including the purity;
-FDR threshold; classes and the copy-number table on the fixtures.
+FDR threshold; classes and the copy-number table on the fixtures. Batch report: flags, outliers, TSVs and the PDF.
 
 ## Container
 

@@ -678,5 +678,99 @@ class TestFixtures(unittest.TestCase):
                 self.assertAlmostEqual(a, b, delta=1e-3 * max(1.0, abs(a)), msg=name)
 
 
+
+class TestBatchReport(unittest.TestCase):
+    """dioscuri_batch.py: flags from per-cell qc.tsv files, outliers, TSV outputs and the PDF."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='dioscuri_batch_')
+        self.addCleanup(shutil.rmtree, self.tmp)
+        base = {'dioscuri_version': '1.0.0', 'noise_model': 'mixture', 'epsilon_status': 'mixture (estimated)',
+                'epsilon': '0.0035', 'noise_q': '0.15', 'ghet_phase_pairs_compared': '1000',
+                'ghet_phase_agreement': '0.997', 'ghet_pairs_usable': '10000', 'ghets_qc_flagged': '100',
+                'artefact_model_SNV_status': 'fitted', 'artefact_model_SNV_prior': '0.45',
+                'artefact_model_SNV_mean_phi': '0.52', 'purity_admixture': '0', 'max_fdr': '0.1',
+                'cnv_table': 'none', 'SNV_eligible': '4000', 'SNV_scored': '1200', 'SNV_scored_fraction': '0.3',
+                'SNV_supported': '700', 'SNV_intermediate': '100', 'SNV_contradicted': '400',
+                'profile_cosine_supported_contradicted': '0.4', 'burden_snvs': '3800',
+                'all_fragments_median': '9'}
+        cells = {'C%02d' % i: dict(base, SNV_supported=str(700 + 10 * i), burden_snvs=str(3800 + 20 * i),
+                                   epsilon=str(0.0034 + 0.0001 * i)) for i in range(8)}
+        cells['C01']['purity_admixture'] = '0.05'
+        cells['C02']['artefact_model_SNV_status'] = 'too few candidates'
+        cells['C03']['ghet_phase_agreement'] = '0.90'
+        cells['C04']['epsilon'] = '0.02'                     # robust outlier
+        cells['C05']['profile_cosine_supported_contradicted'] = '0.95'
+        self.paths = []
+        for c, m in cells.items():
+            path = os.path.join(self.tmp, '%s.dioscuri.qc.tsv' % c)
+            with open(path, 'w') as f:
+                f.write('sample\tmetric\tvalue\n' + ''.join('%s\t%s\t%s\n' % (c, k, v) for k, v in m.items()))
+            self.paths.append(path)
+        self.meta = os.path.join(self.tmp, 'meta.csv')
+        with open(self.meta, 'w', encoding='utf-8-sig') as f:
+            f.write('Sample,Cell-type,Batch\n' + ''.join('%s,Blast,1\n' % c for c in cells))
+        import dioscuri_batch
+        self.mod = dioscuri_batch
+
+    def read(self, prefix):
+        with open(prefix + '.dioscuri.batch.tsv') as f:
+            hdr = f.readline().rstrip('\n').split('\t')
+            return {r[0]: dict(zip(hdr, r)) for r in (line.rstrip('\n').split('\t') for line in f)}
+
+    def test_flags_and_tsv(self):
+        prefix = os.path.join(self.tmp, 'b')
+        self.assertEqual(self.mod.main(['-q'] + self.paths + ['--metadata', self.meta, '-o', prefix, '--no-pdf']), 0)
+        rows = self.read(prefix)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(rows['C00']['flags'], 'none')
+        self.assertIn('ADMIX', rows['C01']['flags'])
+        self.assertIn('MODEL', rows['C02']['flags'])
+        self.assertIn('PHASE', rows['C03']['flags'])
+        self.assertIn('OUTLIER', rows['C04']['flags'])
+        self.assertIn('epsilon high', rows['C04']['outliers'])
+        self.assertIn('SUPART', rows['C05']['flags'])
+        self.assertEqual(rows['C00']['group'], 'Blast')
+        self.assertEqual(rows['C00']['batch'], '1')
+        with open(prefix + '.dioscuri.batch.metrics.tsv') as f:
+            self.assertEqual(sum(1 for _ in f) - 1, 8 * 24)
+
+    def test_dir_and_no_metadata(self):
+        prefix = os.path.join(self.tmp, 'd')
+        self.mod.main(['--dir', self.tmp, '-o', prefix, '--no-pdf'])
+        rows = self.read(prefix)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual({r['group'] for r in rows.values()}, {'all'})
+        self.assertIn('epsilon high', rows['C04']['outliers'])          # technical: checked without groups
+
+    def test_biological_outliers_need_groups(self):
+        # one cell with many more supported SNVs (e.g. a blast among B cells): an outlier only within a known group
+        path = self.paths[6]
+        with open(path) as f:
+            text = f.read().replace('SNV_supported\t760', 'SNV_supported\t5000')
+        with open(path, 'w') as f:
+            f.write(text)
+        p1, p2 = os.path.join(self.tmp, 'nog'), os.path.join(self.tmp, 'g')
+        self.mod.main(['-q'] + self.paths + ['-o', p1, '--no-pdf'])
+        self.mod.main(['-q'] + self.paths + ['--metadata', self.meta, '-o', p2, '--no-pdf'])
+        self.assertNotIn('supported SNVs', self.read(p1)['C06']['outliers'])
+        self.assertIn('supported SNVs high', self.read(p2)['C06']['outliers'])
+
+    def test_duplicate_sample_last_file_wins(self):
+        # the same cell in two qc.tsv files (a re-run, when combining runs): the later file, not a merge of both
+        rerun = os.path.join(self.tmp, 'rerun.dioscuri.qc.tsv')
+        with open(rerun, 'w') as f:
+            f.write('sample\tmetric\tvalue\nC00\tepsilon\t0.005\n')
+        cells = self.mod.read_qc(self.paths + [rerun])
+        self.assertEqual(len(cells), 8)
+        self.assertEqual(cells['C00'], {'epsilon': '0.005'})
+
+    @unittest.skipUnless(HAVE_MPL, 'matplotlib not available')
+    def test_pdf(self):
+        prefix = os.path.join(self.tmp, 'p')
+        self.mod.main(['-q'] + self.paths + ['--metadata', self.meta, '-o', prefix])
+        self.assertGreater(os.path.getsize(prefix + '.dioscuri.batch.pdf'), 10000)
+
+
 if __name__ == '__main__':
     unittest.main()

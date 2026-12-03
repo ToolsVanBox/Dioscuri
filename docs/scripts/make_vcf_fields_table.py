@@ -53,9 +53,10 @@ FIELDS = [
      'candidates whose mean DSP (expected FDR) is <= --max-fdr (0.1), and DSP <= --max-call-p (0.5); threshold set '
      'per variant type, outside --cnv-table regions. intermediate: the rest. Without an artefact model: supported = '
      'DS >= 10 (--qc-ds-high).',
-     'The class to use downstream (PTATO 2: dioscuri_max_fdr). supported = true-mutation calls at <= 10% expected '
-     'FDR in this cell; contradicted = linked reads argue for an artefact; intermediate = not enough evidence '
-     'either way. Threshold and count: FdrThreshold, Supported in ##dioscuriArtefactModel.',
+     'The class to use downstream. supported = true-mutation calls at <= 10% expected FDR in this cell; '
+     'contradicted = linked reads argue for an artefact; intermediate = not enough evidence either way. PTATO 2 '
+     'PASS: supported -> PASS, contradicted -> not PASS, intermediate -> PTAprob (thresholds.ini [Dioscuri] '
+     'max_fdr). Threshold and count: FdrThreshold, Supported in ##dioscuriArtefactModel.',
      'no DS',
      'class'),
     ('DSR', '1 / String',
@@ -183,7 +184,7 @@ def pdf(path):
     matplotlib.rcParams['pdf.fonttype'] = 42
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
-    ink, ink2, line, accent = '#1f1f1f', '#5c5c5c', '#d9d9d9', '#1f5f99'
+    ink, ink2, line, accent = '#000000', '#000000', '#d9d9d9', '#1f5f99'
     cls_col = {'supported': '#2e8b57', 'intermediate': '#b07d00', 'contradicted': '#c0392b'}
     pages = []
 

@@ -27,6 +27,33 @@ Walker 3.0.0.
 - Docs reorganised: `docs/README.md` (index), `docs/method/` (method PDFs), `docs/walker_2.2.0/` (the 2.2.0 issues),
   `docs/logo/` (with `drafts/`, `fonts/`), `docs/scripts/` (all generators). New: `docs/VCF_FIELDS.md` and
   `docs/method/Dioscuri_1.0.0_VCF_fields.pdf` (`make_vcf_fields_table.py`; checks the field list against `dioscuri.py`).
+- Figures: one publication style for every plot (`dioscuri.PLOT_RC`, `dioscuri.axis_style`: black axis lines 1.3 pt,
+  matching ticks; all text black unless coloured for meaning) and capitalised axis labels, in the QC PDF and all docs; leftover "Walker" names in the noise-model
+  and artefact-model reports replaced.
+- Walker 2.2.0 issue PDFs: Dioscuri drawn with DS (not WS) labels; DS >= 10 marked as a fixed reference (Dioscuri
+  1.0.0 sets supported per cell); the outdated "provisional DS >= 10 / >= 20" note replaced.
+- New method PDFs: `Dioscuri_1.0.0_genomic_distribution.pdf`, `Dioscuri_1.0.0_copy_number_LOH.pdf`; resource
+  `resources/dioscuri_signatures.tsv` (COSMIC v3.2 + SBSblood + PTA signatures).
+- 8-cell results (PQD6, run 2026-12-01): `docs/results/Dioscuri_1.0.0_PQD6_8cell_report.pdf`
+  (`docs/scripts/make_8cell_report.py`).
+- PTATO 2.0.0 uses Dioscuri by default (2026-12-02): DSC supported -> PASS, contradicted -> not PASS, intermediate,
+  unscored and DSR-region calls -> PTAprob (PTATO_v2 `bin/functions/dioscuri.R`). `VCF_FIELDS.md` / PDF: DSC row says so.
+- `docs/literature/`: annotated literature list (web + GitHub search, 2026-12-02) and `NOVELTY.md`.
+- Artefact-model report text brought up to date (2026-12-03; `docs/scripts/make_artefact_model_report.py`): per-cell
+  FDR classes in place of the fixed P_artefact <= 0.1, purity term, phi grid 0.1-0.8, page 3 coloured by class (DSC);
+  the test design page replaced by the 8- / 12-cell results and current limits (quoted from those reports). Method
+  and results unchanged.
+- **Batch report** (`dioscuri_batch.py`, 2026-12-02): one PDF + TSVs for a batch of cells from the per-cell qc.tsv
+  files (overview with flagged cells and reasons, metric panels per group, class / burden plots, per-cell table);
+  flags = the per-cell warning rules + robust outliers (technical metrics always; biological ones - prior, supported,
+  burden - only within cell-type groups, so a mixed ~10-cell PTATO run without metadata does not flag biology).
+  Per-cell reports unchanged. In the image
+  (Dockerfile). Tests: 3 (44 in total). Checked on the 8-cell results and on 300 simulated cells (12 pages, ~3 s).
+  2026-12-03: a cell in more than one qc.tsv (a re-run, when combining runs with `--dir`) is taken from the last
+  file with a warning (was silently merged). Test added (46 in total).
+- **Copy-number table required for cells with copy-number changes / LOH** (2026-12-03): README states it (with the
+  BA92 numbers from the 12-cell test: prior 0.47 -> 0.37, truth-set supported 64% -> 85% with the table); `dioscuri.py`
+  warns when run without `--cnv-table`; the batch report overview says so when cells lack a table.
 
 ## Development history as Walker 3.0.0-dev (names as they were then: walker.py, WS, ...)
 

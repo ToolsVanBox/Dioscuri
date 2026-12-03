@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Why Walker needs a robust, depth-aware background discordance model, and what it changes: one PDF from a finished
-Walker run (its pairs.txt, txt, burden.txt and qc.tsv), plus a preview of the new QC report on the same data.
+Why Dioscuri needs a robust, depth-aware background discordance model, and what it changes: one PDF from a finished
+Dioscuri run (its pairs.txt, txt, burden.txt and qc.tsv), plus a preview of the new QC report on the same data.
 
     python3 docs/scripts/make_noise_model_report.py [--run DIR] [--cell CELL] [--out PDF] [--preview-dir DIR]
 
@@ -14,7 +14,7 @@ noise model existed. Candidates are re-scored from the counts in its txt:
   - gHets that fail the genome-wide gHet QC are dropped; a candidate whose informative gHets all fail becomes
     unscored; with several blocks the pooled counts are scored as one block (approximation, ~1% of candidates);
   - the local gHet QC (neighbours within the candidate's window) needs the reads and is not applied.
-The definitive numbers come from re-running Walker; this report shows the expected direction and size.
+The definitive numbers come from re-running Dioscuri; this report shows the expected direction and size.
 """
 import argparse
 import collections
@@ -34,6 +34,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.backends.backend_pdf import PdfPages  # noqa: E402
 
 import dioscuri  # noqa: E402
+plt.rcParams.update(dioscuri.PLOT_RC)                 # shared publication-style axes
 import make_walker_2x_impact as imp  # noqa: E402
 from make_dioscuri_diagrams import (INK, INK2, GRID, MUT_FILL, MUT_EDGE, OTH_FILL, OTH_EDGE, title, footer,  # noqa: E402
                                   canvas, base, arrow)
@@ -168,7 +169,7 @@ def page_need(pdf, cell, pairs, cfg, eps_res, nz):
     fig = plt.figure(figsize=(16.5, 10.2))
     title(fig, 'Why one epsilon per cell is not enough',
           'Germline het pairs linked by the same fragments (cell %s): a discordant fragment shows the alleles of '
-          'both haplotypes. A true mutation shows such noise too; Walker must know how much to expect.' % cell)
+          'both haplotypes. A true mutation shows such noise too; Dioscuri must know how much to expect.' % cell)
     usable = []
     for row in pairs:
         status, total, minor, _ = dioscuri.classify_pair(row, cfg)
@@ -201,8 +202,8 @@ def page_need(pdf, cell, pairs, cfg, eps_res, nz):
             ha='right', va='bottom')
     ax.set_xticks(xs)
     ax.set_xticklabels(labs)
-    ax.set_xlabel('fragments linking the pair (depth)', fontsize=9.5)
-    ax.set_ylabel('discordant fragments per fragment', fontsize=9.5)
+    ax.set_xlabel('Fragments linking the pair (depth)', fontsize=9.5)
+    ax.set_ylabel('Discordant fragments per fragment', fontsize=9.5)
     ax.legend(fontsize=8.5, frameon=False, loc='upper left')
     style(ax)
     ax.set_title('A. Discordance rises with depth', fontsize=11, weight='bold', loc='left', color=INK)
@@ -216,8 +217,8 @@ def page_need(pdf, cell, pairs, cfg, eps_res, nz):
            label='share of discordant fragments')
     ax.set_xticks(xs)
     ax.set_xticklabels(labs)
-    ax.set_xlabel('fragments linking the pair (depth)', fontsize=9.5)
-    ax.set_ylabel('share', fontsize=9.5)
+    ax.set_xlabel('Fragments linking the pair (depth)', fontsize=9.5)
+    ax.set_ylabel('Share', fontsize=9.5)
     ax.legend(fontsize=8.5, frameon=False)
     style(ax)
     ax.set_title('B. Deep pairs dominate the pooled estimate', fontsize=11, weight='bold', loc='left', color=INK)
@@ -227,8 +228,8 @@ def page_need(pdf, cell, pairs, cfg, eps_res, nz):
     ax.hist([[t[1] / t[0] for t in usable if not t[3]], [t[1] / t[0] for t in usable if t[3]]], bins=bins_d,
             stacked=True, color=[NEW, '#e08214'], label=['pairs of QC-passed gHets', 'pair with a QC-failed gHet'])
     ax.set_yscale('log')
-    ax.set_xlabel('minor-combination fraction per pair', fontsize=9.5)
-    ax.set_ylabel('pairs', fontsize=9.5)
+    ax.set_xlabel('Minor-combination fraction per pair', fontsize=9.5)
+    ax.set_ylabel('Pairs', fontsize=9.5)
     ax.legend(fontsize=8.5, frameon=False)
     style(ax)
     ax.set_title('C. A few gHets are out of step', fontsize=11, weight='bold', loc='left', color=INK)
@@ -250,8 +251,8 @@ def page_need(pdf, cell, pairs, cfg, eps_res, nz):
         ax.text(j, g[i][0] / g[i][1], '  n=%d' % g[i][2], fontsize=7.5, color=INK2, va='center')
     ax.set_xticks(range(len(keep)))
     ax.set_xticklabels([dl[i] for i in keep])
-    ax.set_xlabel('distance between the gHets (bp)', fontsize=9.5)
-    ax.set_ylabel('discordant fragments per fragment', fontsize=9.5)
+    ax.set_xlabel('Distance between the gHets (bp)', fontsize=9.5)
+    ax.set_ylabel('Discordant fragments per fragment', fontsize=9.5)
     style(ax)
     ax.set_title('D. ... and with distance (after gHet QC)', fontsize=11, weight='bold', loc='left', color=INK)
     fig.text(0.39, 0.37,
@@ -333,7 +334,7 @@ def page_template_switch(pdf, nz):
                                 edgecolor=OTH_EDGE, lw=1.0, zorder=2))
     base(ax, 154, 86.2, 'G', True, h=4.6, w=2.8)
     base(ax, 182, 86.2, 'C', False, h=4.6, w=2.8)
-    note(142, 80, 'Walker reads this fragment as: gHet allele of the mutated\nhaplotype (G) with REF at the '
+    note(142, 80, 'Dioscuri reads this fragment as: gHet allele of the mutated\nhaplotype (G) with REF at the '
                   'candidate (C), so a REF\nfragment on the mutated haplotype.\n\n'
                   'The opposite switch (A then T) gives an ALT fragment on\nthe other haplotype.\n\n'
                   'Between two gHets, a switch joins one haplotype\'s allele at\nthe first gHet to the other '
@@ -376,10 +377,10 @@ def page_template_switch(pdf, nz):
                   'and again.\nOver-amplified (deep)\nregions were copied the\nmost, so more of their\nfragments '
                   'can be chimeric.', size=9)
     note(70, 11, 'copy rounds (top to bottom)', size=8.5)
-    # bottom right: what Walker does
+    # bottom right: what Dioscuri does
     ax.add_patch(FancyBboxPatch((160, 16), 38, 30, boxstyle='round,pad=0,rounding_size=1.5', facecolor='#f3f3f3',
                                 edgecolor='#bdbdbd', lw=1.0))
-    ax.text(162, 44, 'What Walker does with it', fontsize=10.5, weight='bold', color=INK, va='top')
+    ax.text(162, 44, 'What Dioscuri does with it', fontsize=10.5, weight='bold', color=INK, va='top')
     note(162, 39.5, 'Noise model: most loci are clean\n(%.1f discordant fragments per\n1,000); some are noisy (%.0f per '
                     '100).\nThe share of noisy loci w rises\nwith depth and distance.\n\n'
                     'Not the same as a PTA artefact:\na copy error puts ALT on about\nhalf of one haplotype\'s copies '
@@ -417,13 +418,13 @@ def page_model(pdf, cell, pairs, cfg, nz):
         ax.plot(ns, [dioscuri.noise_w(nz, n, d) for n in ns], color=colr, lw=2.2, label='%d bp' % d)
     ax.axvline(nz['caps'][0], color=INK2, ls=':', lw=0.8)
     ax.set_ylim(0, 0.7)
-    ax.set_xlabel('fragments at the locus (depth)', fontsize=9.5)
-    ax.set_ylabel('share of noisy loci w', fontsize=9.5)
+    ax.set_xlabel('Fragments at the locus (depth)', fontsize=9.5)
+    ax.set_ylabel('Share of noisy loci w', fontsize=9.5)
     ax.legend(fontsize=8.5, frameon=False, title='link distance', title_fontsize=8.5)
     style(ax)
     ax.set_title('A. Share of noisy loci', fontsize=11, weight='bold', loc='left', color=INK)
-    for i, (by, xl) in enumerate((('depth', 'fragments linking the pair (depth)'),
-                                  ('distance', 'distance between the gHets (bp)'))):
+    for i, (by, xl) in enumerate((('depth', 'Fragments linking the pair (depth)'),
+                                  ('distance', 'Distance between the gHets (bp)'))):
         ax = fig.add_axes([0.39 + i * 0.33, 0.5, 0.26, 0.32])
         cal = dioscuri.noise_calibration(pairs, cfg, nz, by, 50)
         xs = np.arange(len(cal))
@@ -436,7 +437,7 @@ def page_model(pdf, cell, pairs, cfg, nz):
         ax.set_xticklabels([c[0] for c in cal])
         ax.set_ylim(0, max(max(c[7] for c in cal), nz['eps_single']) * 1.15)
         ax.set_xlabel(xl, fontsize=9.5)
-        ax.set_ylabel('discordant fragments per fragment', fontsize=9.5)
+        ax.set_ylabel('Discordant fragments per fragment', fontsize=9.5)
         ax.legend(fontsize=8.5, frameon=False, loc='center right' if by == 'depth' else 'lower right')
         style(ax)
         ax.set_title('%s. Calibration by %s (pairs after gHet QC)' % ('BC'[i], by), fontsize=11, weight='bold',
@@ -549,7 +550,7 @@ def page_impact(pdf, cell, rows, sig_args):
             bottom += cnt[c]
     ax.set_xticks(range(3))
     ax.set_xticklabels([s[0] for s in steps], fontsize=8.5)
-    ax.set_ylabel('candidates', fontsize=9.5)
+    ax.set_ylabel('Candidates', fontsize=9.5)
     style(ax)
     ax.set_title('B. Step by step', fontsize=11, weight='bold', loc='left', color=INK)
     # DS vs depth before / now
@@ -567,7 +568,7 @@ def page_impact(pdf, cell, rows, sig_args):
                 ha='right', va='top', fontsize=8.5, color=INK)
         ax.set_ylim(0, 1.8)
         imp.ws_ticks(ax, 1.8)
-        ax.set_xlabel('informative fragments', fontsize=9.5)
+        ax.set_xlabel('Informative fragments', fontsize=9.5)
         ax.set_ylabel('DS', fontsize=9.5)
         style(ax, None)
         ax.set_title('%s. DS vs depth, %s' % ('CD'[i], lab), fontsize=11, weight='bold', loc='left', color=INK)
@@ -594,7 +595,7 @@ def page_impact(pdf, cell, rows, sig_args):
     ax.set_xticks(ticks)
     ax.set_xticklabels(tl, fontsize=8.5)
     ax.set_ylim(0, 1.15)
-    ax.set_ylabel('artefact share of the profile', fontsize=9.5)
+    ax.set_ylabel('Artefact share of the profile', fontsize=9.5)
     style(ax)
     ax.set_title('E. Artefact share of each class (SNVs; signature fit %s vs dataset signatures; bootstrap 90%%)' % art,
                  fontsize=11, weight='bold', loc='left', color=INK)
@@ -612,7 +613,7 @@ def page_impact(pdf, cell, rows, sig_args):
                  fontsize=8.5, color=INK, va='top', linespacing=1.4)
     n_exact = sum(1 for r in sc if r.get('exact'))
     footer(fig, 'Re-scored from the run\'s txt: %d of %d scored candidates exactly (one haplotype block), the rest '
-                'approximately; the local gHet QC needs the reads and is not applied. Re-run Walker for the '
+                'approximately; the local gHet QC needs the reads and is not applied. Re-run Dioscuri for the '
                 'definitive numbers.' % (n_exact, len(sc)))
     pdf.savefig(fig)
     plt.close(fig)
