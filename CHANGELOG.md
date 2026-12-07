@@ -2,6 +2,17 @@
 
 The changes from Walker 2.2.0, as tables (bugs, method), are in `docs/CHANGES.md`. This file is the development log.
 
+## Dioscuri 1.1.0 (2026-12-07)
+
+- **Context priors**: `--artefact-prior context` (new default) learns the artefact prior per cell for C>T at CpG, other
+  C>T and all other SNVs, shrunk towards the single prior (weight of 20 candidates); `single` = 1.0.0 behaviour.
+- Both fits are always written: FORMAT `DSPS`, `DSCS`, `DSPX`, `DSCX`; TXT `P_artefact_single`, `class_single`,
+  `P_artefact_context`, `class_context`; qc.tsv priors per class and supported counts per fit; `PriorUsed` and
+  `ContextPriors` in `##dioscuriArtefactModel`. The signature check keeps using the single-prior values.
+- Results: **change** with the default (DSP, DSC, burden weighted by 1 - P_artefact). DS is unchanged. Checked: tests
+  (48); `single` equal to the previous code in every TXT column of the fixtures; refit of 12 real cells reproduced the
+  1.0.0 classes exactly.
+
 ## Dioscuri 1.0.0 (2026-12-01, in development)
 
 Walker 3.0.0-dev renamed to **Dioscuri** (DIscovery Of Somatic Changes Using Read-linked Inference): the method has

@@ -660,7 +660,7 @@ def qc_preview(out_dir, cell, run, pairs, cfg, eps_res, nz, rows, qc_old):
     sig_file = os.path.join(DEFAULT_BASE, 'signatures_PQD6.tsv')
     if os.path.exists(sig_file):
         allsig = dict(dioscuri.load_signatures(sig_file, []))
-        wcfg['signature_check'] = {'artefact': ('PTA_f_proposed', allsig['PTA_f_proposed']),
+        wcfg['signature_check'] = {'artefact': ('PTA_schweigkofler', allsig['PTA_schweigkofler']),
                                    'true': [(n, allsig[n]) for n in SIGNATURE_CHECK_TRUE]}
     qrows = []
     for r in rows:
@@ -701,7 +701,7 @@ def main():
     ap.add_argument('--cell', default='PQD6GTDBBAE9')
     ap.add_argument('--signatures', default=os.path.join(DEFAULT_BASE, 'extra_signatures.tsv'))
     ap.add_argument('--cosmic', default=os.path.join(DEFAULT_BASE, 'signatures_PQD6.tsv'))
-    ap.add_argument('--artefact-signature', default='PTA_f_proposed')
+    ap.add_argument('--artefact-signature', default='PTA_schweigkofler')
     ap.add_argument('--out', default=os.path.join(DOCS, 'method', 'Dioscuri_1.0.0_noise_model.pdf'))
     ap.add_argument('--preview-dir', default=os.path.join(DEFAULT_BASE, 'analysis'))
     a = ap.parse_args()

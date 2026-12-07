@@ -99,6 +99,12 @@ SNVs (`--purity auto`, or a fixed value); DS and P_artefact use it. c >= 3% give
 (PQD6) one relapse blast had ~3% (its shared clonal mutations carried REF on the mutated haplotype in 27% vs 4-5% in
 the other blasts); the other cells 0-2%.
 
+**Context priors (1.1.0).** PTA artefacts are mostly C>T, so by default (`--artefact-prior context`) the artefact
+prior is learned separately for C>T at CpG sites, other C>T and all other SNVs (needs `--reference`; indels keep one
+prior). `--artefact-prior single` gives one prior per cell, as in 1.0.0. Both are always written (VCF `DSPS`/`DSCS`
+and `DSPX`/`DSCX`, TXT `*_single` / `*_context`); `DSP`/`DSC` are the chosen one. See
+`docs/method/Dioscuri_1.1.0_artefact_model.pdf`.
+
 **Classes, per cell.** Every scored candidate gets a class (VCF `DSC`, TXT `class`): *contradicted* if DS <
 `--qc-ds-low` (1; the reads favour an artefact - on the PQD6 blast truth set 1-3% of true mutations); *supported* if it
 belongs to the largest set of candidates, ranked by P_artefact, whose expected false discovery rate (mean P_artefact) is
@@ -190,7 +196,7 @@ Contig names must be the same in all inputs (Dioscuri warns when somatic contigs
 | `--purity` | `auto` | admixture per cell (0-0.2) or a fixed value (0 = off) |
 | `--cnv-table` | none | copy-number / LOH regions per cell; **required for cells with copy-number changes or LOH** (see above) |
 | `--signature-floor` | none | artefact share the signature fit assigns to true mutations (e.g. 0.17, PQD6 blasts), drawn in the QC report |
-| `--signature-check` | none | `ARTEFACT,TRUE1[,TRUE2...]` columns of `--signatures` (artefact first, then the signatures expected for true mutations, e.g. `PTA_f_proposed,SBS1,SBSblood,SBS18,SBS86,SBS87`): NNLS artefact share per P_artefact band; true signatures with cosine > 0.8 to the artefact (e.g. SBS30) are flagged |
+| `--signature-check` | none | `ARTEFACT,TRUE1[,TRUE2...]` columns of `--signatures` (artefact first, then the signatures expected for true mutations, e.g. `PTA_schweigkofler,SBS1,SBSblood,SBS18,SBS86,SBS87`): NNLS artefact share per P_artefact band; true signatures with cosine > 0.8 to the artefact (e.g. SBS30) are flagged |
 | `--known-info` | none | INFO key of known population variants (e.g. `GNOMAD_COMMON`): scored, but not candidates in the QC profiles and the burden (PTATO passes it) |
 | `--signatures` / `--signatures-exclude` | none | reference 96-channel signatures (TSV, `channel` column) compared with the Dioscuri classes in the QC report (needs `--reference`) |
 | `--burden` | off | LiRA-style rate / burden estimate (see above) |
@@ -210,7 +216,7 @@ gHets are biallelic SNVs, heterozygous in the gHet sample.
 
 | File | Content |
 |---|---|
-| `<prefix>.dioscuri.vcf` (`-f vcf`) | the somatic VCF, every record exactly once, with FORMAT `DS` (score), `DSP` (P_artefact), `DSC` (class), `DSN` (informative gHets), `DSB` (haplotype blocks), `DSF` (informative fragments), `DSD` (discordant fraction), `DSR` (copy-number region) for scored cells (all fields explained in `docs/method/Dioscuri_1.0.0_VCF_fields.pdf`); header lines `##dioscuriVersion`, `##dioscuriCommand`, `##dioscuriEpsilon`, `##dioscuriArtefactModel` (prior, φ distribution, purity, FDR threshold, supported count) |
+| `<prefix>.dioscuri.vcf` (`-f vcf`) | the somatic VCF, every record exactly once, with FORMAT `DS` (score), `DSP` (P_artefact), `DSC` (class), `DSN` (informative gHets), `DSB` (haplotype blocks), `DSF` (informative fragments), `DSD` (discordant fraction), `DSR` (copy-number region), `DSPS`/`DSCS`/`DSPX`/`DSCX` (both priors) for scored cells (all fields explained in `docs/method/Dioscuri_1.1.0_VCF_fields.pdf`); header lines `##dioscuriVersion`, `##dioscuriCommand`, `##dioscuriEpsilon`, `##dioscuriArtefactModel` (prior, φ distribution, purity, FDR threshold, supported count) |
 | `<prefix>.dioscuri.bed` (`-f bed`) | chrom, start, end, sample, DS of scored candidates |
 | `<prefix>.dioscuri.txt` (`-f txt`) | one row per candidate and cell, with header: counts, DS, DS with the fixed ε and with the single pooled ε, gHets that failed QC, the noisy-locus share used (`noise_w`), `DS_learned`, `P_artefact`, `class`, `cnv`, `block_counts` (h0ALT,h0REF,h1ALT,h1REF,w per haplotype block), fragments on the same read / mate only, nearest gHet, VAF, per-gHet `pos:Ra,Rr,Aa,Ar,o:score` (score `qc` = gHet failed QC) |
 | `<prefix>.dioscuri.pairs.txt` (`-f txt`) | the gHet pairs used for ε: allele-combination counts, phased-VCF orientation, status |
@@ -258,8 +264,8 @@ FDR threshold; classes and the copy-number table on the fixtures. Batch report: 
 ## Container
 
 ```
-docker build -t dioscuri:1.0.0 .
-docker run --rm dioscuri:1.0.0 python /dioscuri/dioscuri.py --version
+docker build -t dioscuri:1.1.0 .
+docker run --rm dioscuri:1.1.0 python /dioscuri/dioscuri.py --version
 ```
 
 The image has no ENTRYPOINT (needed for Nextflow with Docker / Google Batch).

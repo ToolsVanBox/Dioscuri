@@ -36,7 +36,7 @@ from array import array
 
 import pysam
 
-__version__ = '1.0.0'
+__version__ = '1.1.0'
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Constants
@@ -157,6 +157,11 @@ def parse_args(argv=None):
     am = p.add_argument_group('learned artefact model (per cell, after scoring)')
     am.add_argument('--no-artefact-model', action='store_true',
                     help='Do not fit the learned artefact model (no P_artefact / DS_learned)')
+    am.add_argument('--artefact-prior', choices=('context', 'single'), default='context',
+                    help='Which fit sets P_artefact (DSP) and the class (DSC): "context" (default) = a separate '
+                         'artefact prior for C>T at CpG, other C>T and all other SNVs, learned per cell (PTA artefacts '
+                         'are mostly C>T; needs --reference); "single" = one prior per cell (Dioscuri 1.0.0). Both are '
+                         'always computed and written (DSPS/DSCS, DSPX/DSCX)')
     am.add_argument('--artefact-model-min-candidates', type=int, default=50,
                     help='Minimum scored candidates of a type to fit the model (default 50; indels with fewer use '
                          'the SNV fit)')
@@ -177,11 +182,11 @@ def parse_args(argv=None):
                          'and look like an artefact')
     am.add_argument('--signature-floor', type=float, default=None,
                     help='Artefact share that the signature fit assigns to true mutations (measured on a truth set, '
-                         'e.g. 0.17 for PTA_f_proposed in the PQD6 blasts); drawn next to the band shares of '
+                         'e.g. 0.17 for PTA_schweigkofler in the PQD6 blasts); drawn next to the band shares of '
                          '--signature-check')
     am.add_argument('--signature-check', default=None, metavar='ARTEFACT,TRUE1[,TRUE2...]',
                     help='Column names in --signatures, the artefact signature first, then the signatures expected '
-                         'for true mutations (e.g. PTA_f_proposed,SBS1,SBSblood,SBS18; used even if excluded with '
+                         'for true mutations (e.g. PTA_schweigkofler,SBS1,SBSblood,SBS18; used even if excluded with '
                          '--signatures-exclude): the QC report compares P_artefact with the artefact share from a '
                          'non-negative least-squares fit per P_artefact band (needs --reference). Avoid true '
                          'signatures that resemble the artefact signature (cosine > 0.8, e.g. SBS30 vs PTA: flagged)')
@@ -961,6 +966,17 @@ ARTEFACT_PHI_GRID = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8)   # above 0.8 an ar
 ARTEFACT_PSEUDO = 0.5         # pseudo-count per phi grid point (keeps empty grid points slightly above 0)
 PURITY_GRID = tuple(i / 100 for i in range(0, 21))             # admixture c searched per cell: 0 - 20%
 ADMIXTURE_WARN = 0.03         # QC warning from this admixture on
+PRIOR_GROUPS = ('CT_CpG', 'CT_other', 'other')   # SNV groups with their own artefact prior (--artefact-prior context)
+PRIOR_STRENGTH = 20           # each group prior is shrunk to the cell's single prior with the weight of 20 candidates
+
+
+def prior_group(context):
+    """Prior group of an SNV from its 96-channel context (pyrimidine strand, e.g. A[C>T]G); None without one."""
+    if not context:
+        return None
+    if '[C>T]' not in context:
+        return 'other'
+    return 'CT_CpG' if context.endswith(']G') else 'CT_other'
 
 
 def candidate_logliks(blocks, noise, phis, purity=0.0):
@@ -999,11 +1015,15 @@ def candidate_logliks(blocks, noise, phis, purity=0.0):
     return (lt_tot, la_tot) if n else None
 
 
-def fit_artefact_model(logliks, phis, pseudo=ARTEFACT_PSEUDO, max_iter=2000, tol=1e-9):
+def fit_artefact_model(logliks, phis, pseudo=ARTEFACT_PSEUDO, max_iter=2000, tol=1e-9, groups=None, anchor=None,
+                       strength=PRIOR_STRENGTH):
     """
     EM over the candidates of one cell: each candidate is a true mutation (prior 1 - pi) or an artefact (prior pi)
     whose phi is drawn from a discrete distribution weights[k] over phis. logliks: [(lt, [la_k])] (log10).
-    Returns {'prior', 'weights', 'loglik' (natural log), 'iterations', 'converged'}.
+    groups (one label per candidate) with anchor (the cell's single prior): a separate pi per label, the phi weights
+    shared; each pi is shrunk to anchor with the weight of `strength` candidates, and candidates labelled None keep
+    anchor. Returns {'prior' (mean over candidates), 'weights', 'loglik' (natural log), 'iterations', 'converged'} and
+    with groups 'priors' {label: pi} and 'group_n' {label: candidates}.
     phi near 1 (an artefact on (nearly) all copies of its haplotype) cannot be told apart from a true mutation by the
     reads, so the grid stops below 1: such artefacts end up in the true class (see the QC report).
     """
@@ -1012,13 +1032,17 @@ def fit_artefact_model(logliks, phis, pseudo=ARTEFACT_PSEUDO, max_iter=2000, tol
         m = max([lt] + la)
         rel.append((10.0 ** (lt - m), [10.0 ** (x - m) for x in la], m))
     k_n = len(phis)
-    prior, weights = 0.5, [1.0 / k_n] * k_n
+    labels = list(groups) if groups is not None else [0] * len(rel)
+    n_g = collections.Counter(labels)
+    start = 0.5 if groups is None else anchor
+    priors, weights = {g: start for g in n_g}, [1.0 / k_n] * k_n
     old = -float('inf')
     ll, it, converged = old, 0, False
     for it in range(1, max_iter + 1):
-        s_a, s_k = 0.0, [0.0] * k_n
+        s_a, s_k = collections.defaultdict(float), [0.0] * k_n
         ll = 0.0
-        for t, a, m in rel:
+        for (t, a, m), g in zip(rel, labels):
+            prior = priors[g]
             parts = [prior * w * x for w, x in zip(weights, a)]
             den = (1.0 - prior) * t + sum(parts)
             if den <= 0:
@@ -1027,25 +1051,40 @@ def fit_artefact_model(logliks, phis, pseudo=ARTEFACT_PSEUDO, max_iter=2000, tol
             for k in range(k_n):
                 r = parts[k] / den
                 s_k[k] += r
-                s_a += r
-        prior = min(max(s_a / len(rel), 1e-6), 1 - 1e-6)
+                s_a[g] += r
+        for g, n in n_g.items():
+            if groups is None:
+                pi = s_a[g] / n
+            elif g is None:
+                pi = anchor
+            else:
+                pi = (s_a[g] + strength * anchor) / (n + strength)
+            priors[g] = min(max(pi, 1e-6), 1 - 1e-6)
         tot = sum(s_k) + pseudo * k_n
         weights = [(x + pseudo) / tot for x in s_k]
         if abs(ll - old) < tol * max(1.0, abs(ll)):
             converged = True
             break
         old = ll
-    return {'prior': prior, 'weights': weights, 'loglik': ll, 'iterations': it, 'converged': converged}
+    out = {'prior': sum(priors[g] * n for g, n in n_g.items()) / len(rel), 'weights': weights, 'loglik': ll,
+           'iterations': it, 'converged': converged}
+    if groups is not None:
+        out['priors'] = {g: v for g, v in priors.items() if g is not None}
+        out['group_n'] = {g: n for g, n in n_g.items() if g is not None}
+        out['anchor'] = anchor
+    return out
 
 
-def artefact_posterior(ll, model):
-    """(P(artefact | data) with the learned prior, DS_learned = -10 log10 P(artefact | data) with equal priors) for
-    one candidate's (lt, [la_k]); DS_learned is DS with the learned phi distribution in place of phi = 0.5."""
+def artefact_posterior(ll, model, prior=None):
+    """(P(artefact | data) with the learned prior (or `prior`), DS_learned = -10 log10 P(artefact | data) with equal
+    priors) for one candidate's (lt, [la_k]); DS_learned is DS with the learned phi distribution in place of
+    phi = 0.5."""
     lt, la = ll
+    prior = model['prior'] if prior is None else prior
     m = max([lt] + la)
     t = 10.0 ** (lt - m)
     a = sum(w * 10.0 ** (x - m) for w, x in zip(model['weights'], la))
-    p = model['prior'] * a / ((1 - model['prior']) * t + model['prior'] * a)
+    p = prior * a / ((1 - prior) * t + prior * a)
     ws = -10.0 * math.log10(a / (t + a)) if a > 0 else 0.0
     return p, max(ws, 0.0)
 
@@ -1063,9 +1102,12 @@ def estimate_artefact_model(cfg, rows, noise):
     phi0 = cfg['artefact_fraction']
     fixed_c = cfg.get('purity')
     by_kind = collections.defaultdict(list)
+    snv_groups = []
     for _, _, r in rows:
         if r.get('candidate') and r.get('block_counts') and not r.get('cnv'):
             by_kind[r['kind']].append(r['block_counts'])
+            if r['kind'] == 'SNV':
+                snv_groups.append(prior_group(r.get('context')))
 
     def fit_at(blocks_list, c, grid):
         lls = [x for x in (candidate_logliks(b, noise, grid, c) for b in blocks_list) if x is not None]
@@ -1093,6 +1135,14 @@ def estimate_artefact_model(cfg, rows, noise):
     if out['indel']['status'] != 'fitted' and out['SNV']['status'] == 'fitted':
         n = out['indel']['n_fit']
         out['indel'] = dict(out['SNV'], status='SNV fit used (%d indel candidates)' % n, n_fit=n, source='SNV')
+    # context priors: SNVs only (indels have no substitution class and keep the single prior)
+    if out['SNV']['status'] == 'fitted' and any(g is not None for g in snv_groups):
+        pairs = [(candidate_logliks(b, noise, phis, purity), g) for b, g in zip(snv, snv_groups)]
+        pairs = [(x, g) for x, g in pairs if x is not None]
+        fit = fit_artefact_model([x for x, _ in pairs], phis, groups=[g for _, g in pairs], anchor=out['SNV']['prior'])
+        fit['mean_phi'] = sum(w * p for w, p in zip(fit['weights'], phis))
+        fit['phis'] = phis
+        out['SNV']['context'] = fit
     return out
 
 
@@ -1115,15 +1165,26 @@ def apply_artefact_model(rows, noise, models, cfg=None):
     """
     phi0 = (cfg or {}).get('artefact_fraction', 0.5)
     single = {'prior': 0.5, 'weights': [1.0], 'phis': (phi0,)}
+    selected = (cfg or {}).get('artefact_prior', 'context')
     for _, _, r in rows:
-        r['P_artefact'] = r['DS_learned'] = None
+        r['P_artefact'] = r['DS_learned'] = r['P_artefact_single'] = r['P_artefact_context'] = None
         model = models.get(r['kind']) if models else None
         if not model or 'prior' not in model or not r.get('block_counts'):
             continue
         c = model.get('purity') or 0.0
         ll = candidate_logliks(r['block_counts'], noise, model['phis'], c)
         if ll is not None:
-            r['P_artefact'], r['DS_learned'] = artefact_posterior(ll, model)
+            r['P_artefact_single'], r['DS_learned'] = artefact_posterior(ll, model)
+            ctx = model.get('context')
+            if r['kind'] != 'SNV':
+                r['P_artefact_context'] = r['P_artefact_single']
+            elif ctx:
+                prior = ctx['priors'].get(prior_group(r.get('context')), ctx['anchor'])
+                r['P_artefact_context'] = artefact_posterior(ll, ctx, prior)[0]
+            use_ctx = selected == 'context' and r['P_artefact_context'] is not None
+            r['P_artefact'] = r['P_artefact_context' if use_ctx else 'P_artefact_single']
+            if use_ctx and r['kind'] == 'SNV':
+                r['DS_learned'] = artefact_posterior(ll, ctx)[1]
         if c > 0:
             per_block = [artefact_posterior(x, single)[1] for x in
                          (candidate_logliks([b], noise, (phi0,), c) for b in r['block_counts']) if x is not None]
@@ -1139,30 +1200,49 @@ def apply_classes(rows, models, cfg):
     set of candidates with expected FDR <= --max-fdr, and P_artefact <= --max-call-p), intermediate otherwise.
     Without a fitted artefact model: supported = DS >= --qc-ds-high (fixed threshold). The threshold is set per variant
     type on the candidates outside copy-number regions; rows in such regions get a class too, flagged by 'cnv'.
+    Done for each fit (class_single, class_context; each with its own threshold); 'class' and the model's
+    fdr_threshold / n_supported / expected_fdr are those of the fit chosen with --artefact-prior.
     """
+    selected = cfg.get('artefact_prior', 'context')
     for kind in ('SNV', 'indel'):
         model = (models or {}).get(kind) or {}
-        ps = [r['P_artefact'] for _, _, r in rows if r['kind'] == kind and r.get('candidate') and not r.get('cnv')
-              and r.get('P_artefact') is not None]
-        t = fdr_threshold(ps, cfg['max_fdr']) if ps else None
-        if t is not None:
-            t = min(t, cfg['max_call_p'])
+        for which in ('single', 'context'):
+            pkey, ckey = 'P_artefact_' + which, 'class_' + which
+            if not any(pkey in r for _, _, r in rows):
+                pkey = 'P_artefact'                       # rows without per-fit values: one set of classes
+            ps = [r[pkey] for _, _, r in rows if r['kind'] == kind and r.get('candidate') and not r.get('cnv')
+                  and r.get(pkey) is not None]
+            t = fdr_threshold(ps, cfg['max_fdr']) if ps else None
+            if t is not None:
+                t = min(t, cfg['max_call_p'])
+            if model:
+                sel = [p for p in ps if t is not None and p <= t]
+                model['fdr_threshold_' + which] = t
+                model['n_supported_' + which] = len(sel)
+                model['expected_fdr_' + which] = statistics.mean(sel) if sel else float('nan')
+            have = any(r.get(pkey) is not None for _, _, r in rows if r['kind'] == kind)
+            for _, _, r in rows:
+                if r['kind'] != kind:
+                    continue
+                if r.get('DS') is None:
+                    r[ckey] = None
+                elif r['DS'] < cfg['qc_ds_low']:
+                    r[ckey] = 'contradicted'
+                elif r.get(pkey) is not None:
+                    r[ckey] = 'supported' if t is not None and r[pkey] <= t else 'intermediate'
+                elif which == 'context' and not have:
+                    r[ckey] = None                        # no context fit
+                else:
+                    r[ckey] = 'supported' if r['DS'] >= cfg['qc_ds_high'] else 'intermediate'
+        # the fit in use (context only where it exists)
+        use = 'context' if selected == 'context' and (kind != 'SNV' or model.get('context')) else 'single'
         if model:
-            sel = [p for p in ps if t is not None and p <= t]
-            model['fdr_threshold'] = t
-            model['n_supported'] = len(sel)
-            model['expected_fdr'] = statistics.mean(sel) if sel else float('nan')
+            model['prior_used'] = use
+            for k in ('fdr_threshold', 'n_supported', 'expected_fdr'):
+                model[k] = model[k + '_' + use]
         for _, _, r in rows:
-            if r['kind'] != kind:
-                continue
-            if r.get('DS') is None:
-                r['class'] = None
-            elif r['DS'] < cfg['qc_ds_low']:
-                r['class'] = 'contradicted'
-            elif r.get('P_artefact') is not None:
-                r['class'] = 'supported' if t is not None and r['P_artefact'] <= t else 'intermediate'
-            else:
-                r['class'] = 'supported' if r['DS'] >= cfg['qc_ds_high'] else 'intermediate'
+            if r['kind'] == kind:
+                r['class'] = r['class_' + use]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1748,7 +1828,10 @@ def estimate_burden(cfg, cell, rows, power_hist, block_info, noise, pair_rows=()
             m[c] += 1
             if have_post:
                 pa = r.get('P_artefact')
-                m_post[c] += 1 - (pa if pa is not None else am['prior'])
+                if pa is None:
+                    ctx = am.get('context') if am.get('prior_used') == 'context' else None
+                    pa = ctx['priors'].get(prior_group(r.get('context')), ctx['anchor']) if ctx else am['prior']
+                m_post[c] += 1 - pa
     cs = list(range(2, cap + 1))
     # power lost because noise puts a discordant fragment on a true variant (LiRA's d_c, from gHet pairs)
     dc = empirical_dc(pair_rows, cfg, noise, cs)
@@ -1845,7 +1928,8 @@ def contig_order(vcf_path, header):
 # Output
 # ---------------------------------------------------------------------------------------------------------------------
 TXT_COLUMNS = ['sample', 'chrom', 'pos', 'ref', 'alt', 'type', 'DS', 'DS_ghet_mean', 'DS_min', 'DS_fixed_epsilon',
-               'DS_single_epsilon', 'DS_learned', 'P_artefact', 'class', 'cnv', 'haplotype_blocks', 'read_backed_blocks', 'blocks_joined_by_phase', 'mut_hap_alt',
+               'DS_single_epsilon', 'DS_learned', 'P_artefact', 'class', 'P_artefact_single', 'class_single',
+               'P_artefact_context', 'class_context', 'cnv', 'haplotype_blocks', 'read_backed_blocks', 'blocks_joined_by_phase', 'mut_hap_alt',
                'mut_hap_ref', 'other_hap_alt', 'other_hap_ref', 'pooled_other', 'ghets_in_window', 'ghets_linked',
                'ghets_informative', 'ghets_qc_failed', 'fragments', 'same_read_fragments', 'mate_only_fragments',
                'n_cis', 'n_trans', 'n_other', 'discordant_fraction', 'noise_w', 'composite_c', 'nearest_ghet_bp', 'vaf',
@@ -1869,6 +1953,12 @@ def fmt(x, digits=6):
     return str(x)
 
 
+def context_prior_text(ctx):
+    """'CT_CpG:0.12(n=80) ...' for the header, the qc.tsv and the QC page."""
+    return ' '.join('%s:%s(n=%d)' % (g, fmt(ctx['priors'][g], 3), ctx['group_n'][g])
+                    for g in PRIOR_GROUPS if g in ctx['priors'])
+
+
 def add_header_lines(header, cfg, eps_res):
     header.add_line('##dioscuriVersion=%s' % __version__)
     header.add_line('##dioscuriCommand=%s' % ' '.join(cfg['argv']))
@@ -1889,6 +1979,11 @@ def add_header_lines(header, cfg, eps_res):
                              fmt(am['prior'], 4), fmt(am['mean_phi'], 4), ' '.join(fmt(x) for x in am['phis']),
                              ' '.join(fmt(x, 4) for x in am['weights']), fmt(am.get('purity'), 3), fmt(cfg['max_fdr']),
                              fmt(am.get('fdr_threshold'), 4), am.get('n_supported', 'NA')))
+                line += ',PriorUsed=%s' % am.get('prior_used', 'single')
+                if am.get('context'):
+                    line += ',SingleSupported=%s,ContextSupported=%s,ContextPriors="%s"' % (
+                        am.get('n_supported_single', 'NA'), am.get('n_supported_context', 'NA'),
+                        context_prior_text(am['context']))
             header.add_line(line + '>')
     defs = [
         ('DS', '1', 'Float', 'Dioscuri score: phred-scaled probability that the linked-read pattern is not explained '
@@ -1904,7 +1999,12 @@ def add_header_lines(header, cfg, eps_res):
                               'it)'),
         ('DSP', '1', 'Float', 'Dioscuri: posterior probability that the variant is a PTA artefact (learned per cell: '
                               'artefact prior, distribution of the artefact fraction phi, purity; artefacts on all '
-                              'copies of their haplotype are not detectable)'),
+                              'copies of their haplotype are not detectable). From the fit chosen with --artefact-prior '
+                              '(see ##dioscuriArtefactModel PriorUsed)'),
+        ('DSPS', '1', 'Float', 'Dioscuri: DSP with one artefact prior per cell'),
+        ('DSCS', '1', 'String', 'Dioscuri: DSC with one artefact prior per cell'),
+        ('DSPX', '1', 'Float', 'Dioscuri: DSP with context priors (SNVs: C>T at CpG, other C>T, other; indels as DSPS)'),
+        ('DSCX', '1', 'String', 'Dioscuri: DSC with context priors'),
     ]
     for fid, num, typ, desc in defs:
         if fid in header.formats:
@@ -1965,6 +2065,11 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
                             call['DSP'] = round(res['P_artefact'], 5)
                         if res.get('class'):
                             call['DSC'] = res['class']
+                        for tag, which in (('S', 'single'), ('X', 'context')):
+                            if res.get('P_artefact_' + which) is not None:
+                                call['DSP' + tag] = round(res['P_artefact_' + which], 5)
+                            if res.get('class_' + which):
+                                call['DSC' + tag] = res['class_' + which]
                         if res.get('cnv'):
                             call['DSR'] = res['cnv'].replace(',', '_')
                     if bed_out:
@@ -1974,6 +2079,8 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
                                              fmt(res['DS_ghet_mean']), fmt(res['DS_min']), fmt(res['DS_fixed']),
                                              fmt(res['DS_single']), fmt(res.get('DS_learned')),
                                              fmt(res.get('P_artefact'), 5), res.get('class') or 'NA',
+                                             fmt(res.get('P_artefact_single'), 5), res.get('class_single') or 'NA',
+                                             fmt(res.get('P_artefact_context'), 5), res.get('class_context') or 'NA',
                                              res.get('cnv') or '.', fmt(res['haplotype_blocks']), fmt(res['read_backed_blocks']),
                                              fmt(res['blocks_joined_by_phase']), fmt(res['mut_hap_alt']),
                                              fmt(res['mut_hap_ref']), fmt(res['other_hap_alt']),
@@ -2190,6 +2297,13 @@ def qc_metrics(cfg, cell, rows, eps):
         m['artefact_model_%s_status' % kind] = am.get('status', 'not fitted')
         m['artefact_model_%s_candidates' % kind] = am.get('n_fit', 0)
         m['artefact_model_%s_prior' % kind] = am.get('prior', float('nan'))
+        m['artefact_model_%s_prior_used' % kind] = am.get('prior_used', 'NA')
+        ctx = am.get('context') if kind == 'SNV' else None
+        if kind == 'SNV':
+            for g in PRIOR_GROUPS:
+                m['artefact_model_SNV_prior_%s' % g] = ctx['priors'].get(g, float('nan')) if ctx else float('nan')
+        for which in ('single', 'context'):
+            m['%s_supported_%s_prior' % (kind, which)] = am.get('n_supported_' + which, float('nan'))
         m['artefact_model_%s_mean_phi' % kind] = am.get('mean_phi', float('nan'))
         m['artefact_model_%s_phi_weights' % kind] = (' '.join(fmt(x, 4) for x in am['weights'])
                                                      if 'weights' in am else 'NA')
@@ -2450,6 +2564,9 @@ def qc_page_overview(pdf, plt, cfg, cell, m, eps, rows, pair_rows, burden_cell, 
                     fmt(m['SNV_ds_high_expected_fdr'], 2)))
     else:
         atxt = 'not fitted: %s' % snv_am.get('status', 'disabled (--no-artefact-model, legacy or no pooling)')
+    if snv_am.get('context'):
+        atxt += ' Classes from the %s prior (context priors: %s).' % (snv_am.get('prior_used'),
+                                                                      context_prior_text(snv_am['context']))
     block('Learned artefact model', atxt)
     if ps is not None:
         pr = ps['profiles']
@@ -2932,15 +3049,17 @@ def signature_check_bands(cfg, rows):
     trues = [sig for _, sig in chk['true']]
     idx = {c: i for i, c in enumerate(SBS96)}
     out = []
+    # always the single-prior values: the context priors already use the substitution, so would not be independent
+    key = 'P_artefact_single' if any('P_artefact_single' in r for r in rows) else 'P_artefact'
     for lo, hi in POSTERIOR_BANDS:
-        sel = [r for r in rows if r['kind'] == 'SNV' and r.get('candidate') and r.get('P_artefact') is not None
-               and lo <= r['P_artefact'] < hi and r.get('context') in idx]
+        sel = [r for r in rows if r['kind'] == 'SNV' and r.get('candidate') and r.get(key) is not None
+               and lo <= r[key] < hi and r.get('context') in idx]
         counts = [0] * 96
         for r in sel:
             counts[idx[r['context']]] += 1
         share, fit = signature_fit_share(normalise(counts), art, trues) if sel else (float('nan'), float('nan'))
         label = '%g-%g' % (lo, min(hi, 1.0))
-        out.append((label, len(sel), statistics.mean(r['P_artefact'] for r in sel) if sel else float('nan'),
+        out.append((label, len(sel), statistics.mean(r[key] for r in sel) if sel else float('nan'),
                     share, fit))
     return out
 
@@ -3031,7 +3150,7 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
         ok = [b for b in bands if b[1] >= QC_MIN_VARIANTS_BIN]
         okx = [x for x, b in zip(xs, bands) if b[1] >= QC_MIN_VARIANTS_BIN]
         ax.bar([x - 0.2 for x in okx], [b[2] for b in ok], width=0.38, color=QC_COL['model'],
-               label='model: mean P_artefact')
+               label='model (single prior): mean P_artefact')
         ax.bar([x + 0.2 for x in okx], [b[3] for b in ok], width=0.38, color='#7570b3',
                label='signature fit: share of %s' % cfg['signature_check']['artefact'][0])
         ax.set_xticks(xs)
@@ -3066,6 +3185,14 @@ def qc_page_artefact(pdf, plt, cfg, cell, m, eps, rows):
         'indels: %s%s' % (ind.get('status', 'not fitted'), ', prior %.2f, mean phi %.2f' % (
             ind['prior'], ind['mean_phi']) if 'prior' in ind else ''),
     ]
+    ctx = snv.get('context')
+    if ctx:
+        lines += ['classes from: %s prior; supported SNVs single %d, context %d' % (
+            snv.get('prior_used'), snv['n_supported_single'], snv['n_supported_context'])]
+        lines += _wrap('context priors: ' + context_prior_text(ctx), 88).split('\n')
+        lines += ['panel D uses the single-prior values']
+    else:
+        lines += ['context priors: not fitted (needs --reference)']
     chk = cfg.get('signature_check')
     if chk:
         lines += _wrap('signature check (D): %s vs %s' % (chk['artefact'][0], ', '.join(n for n, _ in chk['true'])),
@@ -3244,6 +3371,9 @@ def main(argv=None):
             sys.exit('dioscuri: signatures file %s not found' % args.signatures)
         signatures = load_signatures(args.signatures, args.signatures_exclude)
     cnv = load_cnv_table(args.cnv_table, cells) if args.cnv_table else {}
+    if args.artefact_prior == 'context' and not args.reference:
+        sys.stderr.write('dioscuri: warning: --artefact-prior context needs --reference (sequence context): the single '
+                         'prior is used.\n')
     if not args.cnv_table:
         sys.stderr.write('dioscuri: warning: no --cnv-table. If a cell carries copy-number changes or LOH, give them: '
                          'otherwise they bias the artefact model, the classes and the burden of the whole cell.\n')
@@ -3281,7 +3411,7 @@ def main(argv=None):
         'min_mapq': args.min_mapq, 'min_bq': args.min_bq, 'max_insert': args.max_insert,
         'mate_linkage': not args.no_mate_linkage, 'include_improper_pairs': args.include_improper_pairs,
         'legacy_scoring': args.legacy_scoring, 'ghet_pooling': not args.no_ghet_pooling,
-        'artefact_fraction': args.artefact_fraction,
+        'artefact_fraction': args.artefact_fraction, 'artefact_prior': args.artefact_prior,
         'signatures': signatures, 'signatures_path': args.signatures, 'known_info': args.known_info, 'epsilon': args.epsilon, 'epsilon_fixed': args.epsilon_fixed,
         'epsilon_min': args.epsilon_min, 'epsilon_max': args.epsilon_max, 'epsilon_stride': args.epsilon_stride,
         'epsilon_min_fragments': args.epsilon_min_fragments, 'epsilon_min_pairs': args.epsilon_min_pairs,

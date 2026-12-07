@@ -205,6 +205,36 @@ class TestScoring(unittest.TestCase):
         low = [t for p, t in zip(post, truth) if p < 0.2]
         self.assertLess(sum(low) / len(low), 0.2)
 
+    def test_context_priors(self):
+        import random
+        rnd = random.Random(5)
+        noise = {'eps': 0.004, 'q': None}
+        phis = dioscuri.ARTEFACT_PHI_GRID
+        rate = {'CT_other': 0.7, 'CT_CpG': 0.15, 'other': 0.1}
+        data, groups = [], []
+        for g, pi in rate.items():
+            for _ in range(900):
+                n = rnd.randint(3, 20)
+                p_alt = 0.5 if rnd.random() < pi else 1 - noise['eps']
+                a = sum(rnd.random() < p_alt for _ in range(n))
+                if a:
+                    data.append(dioscuri.candidate_logliks([(a, n - a, 0, 5, 0.0)], noise, phis))
+                    groups.append(g)
+        single = dioscuri.fit_artefact_model(data, phis)
+        fit = dioscuri.fit_artefact_model(data, phis, groups=groups, anchor=single['prior'])
+        for g, pi in rate.items():
+            self.assertAlmostEqual(fit['priors'][g], pi, delta=0.07)
+        self.assertGreater(fit['loglik'], single['loglik'])
+        # a tiny group stays near the cell's single prior; unlabelled candidates take it
+        small = dioscuri.fit_artefact_model(data, phis, groups=['x'] * (len(data) - 2) + ['tiny', None],
+                                            anchor=single['prior'])
+        self.assertAlmostEqual(small['priors']['tiny'], single['prior'], delta=0.05)
+        self.assertEqual(sorted(small['priors']), ['tiny', 'x'])
+        self.assertEqual(dioscuri.prior_group('A[C>T]G'), 'CT_CpG')
+        self.assertEqual(dioscuri.prior_group('G[C>T]A'), 'CT_other')
+        self.assertEqual(dioscuri.prior_group('A[T>C]G'), 'other')
+        self.assertIsNone(dioscuri.prior_group(None))
+
     def test_nnls_signature_share(self):
         a = dioscuri.normalise([1.0 if i % 3 == 0 else 0.1 for i in range(96)])
         b = dioscuri.normalise([1.0 if i % 3 == 1 else 0.1 for i in range(96)])
@@ -593,6 +623,30 @@ class TestFixtures(unittest.TestCase):
         self.assertTrue(qc0['artefact_model_SNV_status'].startswith('too few candidates'))
         self.assertTrue(all(r['P_artefact'] == 'NA' for r in read_txt(self.run_dioscuri('default') + '.dioscuri.txt')
                             .values()))
+
+    def test_artefact_prior_switch(self):
+        ref = os.path.join(self.fx, 'ref.fa')
+        opts = ('--artefact-model-min-candidates', '3')
+        runs = {}
+        for name, extra in (('ctx', ('--reference', ref)), ('one', ('--reference', ref, '--artefact-prior', 'single')),
+                            ('noref', ())):
+            prefix = self.run_dioscuri('prior_' + name, *(opts + extra))
+            runs[name] = (read_txt(prefix + '.dioscuri.txt'), read_vcf(prefix + '.dioscuri.vcf')[0],
+                          read_qc(prefix + '.dioscuri.qc.tsv'))
+        self.assertEqual(runs['ctx'][2]['artefact_model_SNV_prior_used'], 'context')
+        self.assertEqual(runs['one'][2]['artefact_model_SNV_prior_used'], 'single')
+        self.assertEqual(runs['noref'][2]['artefact_model_SNV_prior_used'], 'single')
+        for pos, r in runs['ctx'][0].items():
+            o = runs['one'][0][pos]
+            # both fits are written whatever the switch; the switch only picks DSP / DSC
+            for k in ('P_artefact_single', 'class_single', 'P_artefact_context', 'class_context', 'DS'):
+                self.assertEqual(r[k], o[k], (pos, k))
+            self.assertEqual((r['P_artefact'], r['class']), (r['P_artefact_context'], r['class_context']))
+            self.assertEqual((o['P_artefact'], o['class']), (o['P_artefact_single'], o['class_single']))
+            self.assertEqual(runs['noref'][0][pos]['P_artefact_context'] == 'NA', r['type'] == 'SNV' or r['P_artefact_single'] == 'NA')
+            if r['P_artefact_context'] != 'NA':
+                self.assertEqual(runs['ctx'][1][pos]['DSCX'], r['class_context'])
+                self.assertEqual(runs['ctx'][1][pos]['DSCS'], r['class_single'])
 
     def test_classes_and_cnv_table(self):
         exp = self.exp

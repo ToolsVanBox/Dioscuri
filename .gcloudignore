@@ -1,0 +1,9 @@
+# gcloud builds submit uploads only what the image needs (never docs/, results or tests)
+*
+!Dockerfile
+!requirements.txt
+!dioscuri.py
+!dioscuri_batch.py
+!README.md
+!CHANGELOG.md
+!LICENSE

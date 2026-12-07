@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-The learned PTA artefact model of Dioscuri 1.0.0 (2026-12-01; text updated 2026-12-03): why it is needed, what it does, how it
+The learned PTA artefact model of Dioscuri 1.1.0 (2026-12-07: context priors added, pages 6-7): why it is needed, what it does, how it
 sets the classes, how it compares with mutational signatures, and what it changes for the burden. One PDF from a finished
 Dioscuri run (one cell), plus the results of the 12-cell test quoted from results/Dioscuri_1.0.0_PQD6_12cell_report.pdf.
 
@@ -41,7 +41,7 @@ MODEL, SIGC, WSC = '#1b9e77', '#7570b3', '#7f7f7f'
 TRUE_SET = ('SBS1', 'SBSblood', 'SBS17a', 'SBS17b', 'SBS18', 'SBS37', 'SBS86', 'SBS87')
 BANDS = dioscuri.POSTERIOR_BANDS
 # quoted from results/Dioscuri_1.0.0_PQD6_12cell_report.pdf (run dioscuri_runs_20261203_bab3), not computed here
-SIG_FLOOR = 0.17              # PTA_f_proposed share of the blast truth set (true mutations)
+SIG_FLOOR = 0.17              # PTA_schweigkofler share of the blast truth set (true mutations)
 
 
 def style(ax, grid='y'):
@@ -58,7 +58,7 @@ def prepare(run, cell):
            'epsilon_min_pairs': 100, 'epsilon_max_pair_discordance': 0.3, 'epsilon_fixed': 0.001,
            'noise_model': 'mixture', 'no_ghet_qc': False, 'ghet_qc_min_pairs': 3, 'ghet_qc_pair_discordance': 0.05,
            'ghet_qc_bad_share': 0.5, 'artefact_fraction': 0.5, 'artefact_model_min_candidates': 50,
-           'max_fdr': 0.1, 'max_call_p': 0.5, 'purity': None, 'cnv': {}, 'qc_ds_low': 1.0, 'qc_ds_high': 10.0, 'burden_min_c': 5, 'burden_max_c': 30}
+           'max_fdr': 0.1, 'max_call_p': 0.5, 'artefact_prior': 'single', 'purity': None, 'cnv': {}, 'qc_ds_low': 1.0, 'qc_ds_high': 10.0, 'burden_min_c': 5, 'burden_max_c': 30}
     pairs = mnr.load_pairs(os.path.join(run, cell + '.walker.pairs.txt'))
     eps_res = dioscuri.estimate_epsilon(pairs, cfg)
     nz = dioscuri.estimate_noise(pairs, cfg, eps_res)
@@ -165,7 +165,7 @@ def page_why(pdf, cell, sc, sf):
               ('DS 10-20', [r for r in sc if 10 <= r['DS'] < 20]), ('DS >= 20', [r for r in sc if r['DS'] >= 20])]
     xs, vals = [], []
     for i, (lab, sel) in enumerate(groups):
-        s = sf.share(sel, 'PTA_f_proposed', TRUE_SET)
+        s = sf.share(sel, 'PTA_schweigkofler', TRUE_SET)
         if s:
             ax2.bar(i, s['share'], color=SIGC, width=0.6)
             ax2.plot([i, i], [s['lo'], s['hi']], color=INK, lw=1)
@@ -180,13 +180,14 @@ def page_why(pdf, cell, sc, sf):
     panel_title(ax2, 'Signature fit by DS band (%s)' % cell)
     fig.text(0.48, 0.28,
              'In this cell even the DS >= 10 candidates look largely artefact-like by their mutational profile\n'
-             '(non-negative fit of PTA_f_proposed plus the signatures expected for true mutations in this dataset:\n'
+             '(non-negative fit of PTA_schweigkofler plus the signatures expected for true mutations in this dataset:\n'
              '%s; bars: 90%% bootstrap intervals).\n\n'
+             'Pages 2-5 use one artefact prior per cell; pages 6-7 add the separate C>T priors of 1.1.0.\n'
              'The learned artefact model (next pages) replaces the two fixed assumptions by estimates from the cell\n'
              'itself: the distribution of φ among its artefacts and the share of artefacts among its candidates.'
              % ', '.join(TRUE_SET), fontsize=10, color=INK, va='top', linespacing=1.5)
     footer(fig, 'Cartoon simplified (copies of one haplotype through PTA rounds). SBS30 is left out of the fit: cosine '
-                '0.89 with PTA_f_proposed (page 4).')
+                '0.89 with PTA_schweigkofler (page 4).')
     pdf.savefig(fig)
     plt.close(fig)
 
@@ -383,7 +384,7 @@ def page_signatures(pdf, cell, sc, sf):
     labels = []
     for i, (lo, hi) in enumerate(BANDS):
         sel = [r for r in sc if lo <= r['P_artefact'] < hi]
-        s = sf.share(sel, 'PTA_f_proposed', TRUE_SET)
+        s = sf.share(sel, 'PTA_schweigkofler', TRUE_SET)
         labels.append('%g-%g\nn=%d' % (lo, min(hi, 1), len(sel)))
         if sel:
             ax.bar(i - 0.2, np.mean([r['P_artefact'] for r in sel]), width=0.38, color=MODEL,
@@ -399,12 +400,12 @@ def page_signatures(pdf, cell, sc, sf):
     ax.set_ylabel('Artefact share', fontsize=9.5)
     ax.legend(fontsize=8.5, frameon=False, loc='upper left', ncol=2)
     style(ax)
-    panel_title(ax, 'A. Model vs signatures (PTA_f_proposed + %d true signatures)' % len(TRUE_SET))
+    panel_title(ax, 'A. Model vs signatures (PTA_schweigkofler + %d true signatures)' % len(TRUE_SET))
     # B: sensitivity to the signature set
     ax = fig.add_axes([0.56, 0.47, 0.41, 0.36])
-    sets = [('SBSblood only', 'PTA_f_proposed', ('SBSblood',)),
-            ('dataset set,\nno SBS30', 'PTA_f_proposed', TRUE_SET),
-            ('dataset set\nwith SBS30', 'PTA_f_proposed', TRUE_SET + ('SBS30',)),
+    sets = [('SBSblood only', 'PTA_schweigkofler', ('SBSblood',)),
+            ('dataset set,\nno SBS30', 'PTA_schweigkofler', TRUE_SET),
+            ('dataset set\nwith SBS30', 'PTA_schweigkofler', TRUE_SET + ('SBS30',)),
             ('no SBS30,\nPTA_middelkamp', 'PTA_middelkamp', TRUE_SET)]
     low = [r for r in sc if r['P_artefact'] < 0.2]
     wsup = [r for r in sc if r['DS'] >= 10]
@@ -424,11 +425,11 @@ def page_signatures(pdf, cell, sc, sf):
     ax.legend(fontsize=8.5, frameon=False, loc='upper left', ncol=2)
     style(ax)
     panel_title(ax, 'B. How much depends on the signature set')
-    # C: cosine of PTA_f_proposed with the others
+    # C: cosine of PTA_schweigkofler with the others
     ax = fig.add_axes([0.1, 0.09, 0.27, 0.26])
     names = [n for n in ('SBS1', 'SBSblood', 'SBS17a', 'SBS17b', 'SBS18', 'SBS30', 'SBS37', 'SBS86', 'SBS87',
                          'PTA_middelkamp')]
-    cs = [dioscuri.cosine(sf.sigs['PTA_f_proposed'], sf.sigs[n]) for n in names]
+    cs = [dioscuri.cosine(sf.sigs['PTA_schweigkofler'], sf.sigs[n]) for n in names]
     ax.barh(range(len(names)), cs, color=['#c0392b' if c > 0.8 and n != 'PTA_middelkamp' else '#9e9e9e'
                                           for n, c in zip(names, cs)])
     ax.set_yticks(range(len(names)))
@@ -436,11 +437,11 @@ def page_signatures(pdf, cell, sc, sf):
     ax.invert_yaxis()
     ax.axvline(0.8, color=INK2, ls=':', lw=1)
     ax.set_xlim(0, 1)
-    ax.set_xlabel('Cosine with PTA_f_proposed', fontsize=9.5)
+    ax.set_xlabel('Cosine with PTA_schweigkofler', fontsize=9.5)
     style(ax, 'x')
     panel_title(ax, 'C. Which signatures look like the artefact')
-    s_low = sf.share(low, 'PTA_f_proposed', TRUE_SET)
-    s_30 = sf.share(low, 'PTA_f_proposed', TRUE_SET + ('SBS30',))
+    s_low = sf.share(low, 'PTA_schweigkofler', TRUE_SET)
+    s_30 = sf.share(low, 'PTA_schweigkofler', TRUE_SET + ('SBS30',))
     top = sorted(s_low['weights'].items(), key=lambda x: -x[1])[:3]
     p_low = float(np.mean([r['P_artefact'] for r in low]))
     fig.text(0.42, 0.34,
@@ -448,9 +449,9 @@ def page_signatures(pdf, cell, sc, sf):
              '- Direction: the highest P_artefact bands are the most artefact-like and the lowest band the least (A); '
              'the bands between\n   are not strictly ordered.\n'
              '- Lowest band (P_artefact < 0.2, n = %d): signatures %.0f%% artefact, model %.0f%%. Part of this gap is '
-             'the signature fit itself: true\n   mutations (blast truth set) already fit as %.0f%% PTA_f_proposed. The '
+             'the signature fit itself: true\n   mutations (blast truth set) already fit as %.0f%% PTA_schweigkofler. The '
              'rest may be artefacts on (nearly) all copies, which\n   the reads cannot see.\n'
-             '- The signature set matters (B): SBS30 has cosine %.2f with PTA_f_proposed (C); with SBS30 in the fit the '
+             '- The signature set matters (B): SBS30 has cosine %.2f with PTA_schweigkofler (C); with SBS30 in the fit the '
              'share falls to %.0f%%\n   with a wide interval. SBS30 is not an obvious process in these cells, so it is '
              'left out.\n'
              '- The confident band carries %s: plausible true mutations in a B cell sampled at\n'
@@ -461,10 +462,10 @@ def page_signatures(pdf, cell, sc, sf):
              '- Healthy B cells, P_artefact < 0.2: 0.46 (0.18-0.66, n = 66): the supported set may hold more artefacts '
              'than the model says.\n   Open: the floor comes from blasts, and there is no B-cell truth set yet.'
              % (len(low), 100 * s_low['share'], 100 * p_low, 100 * SIG_FLOOR,
-                dioscuri.cosine(sf.sigs['PTA_f_proposed'], sf.sigs['SBS30']), 100 * s_30['share'],
+                dioscuri.cosine(sf.sigs['PTA_schweigkofler'], sf.sigs['SBS30']), 100 * s_30['share'],
                 ', '.join('%s %.2f' % t for t in top), SIG_FLOOR),
              fontsize=10, color=INK, va='top', linespacing=1.4)
-    footer(fig, 'Signatures: COSMIC v3.2 (GRCh38, via MutationalPatterns), SBSblood (Machado et al. 2022), PTA_f_proposed '
+    footer(fig, 'Signatures: COSMIC v3.2 (GRCh38, via MutationalPatterns), SBSblood (Machado et al. 2022), PTA_schweigkofler '
                 'and PTA_middelkamp (extra_signatures.tsv). Intervals: 300 bootstrap resamples of the candidates.')
     pdf.savefig(fig)
     plt.close(fig)
@@ -528,6 +529,130 @@ def page_burden(pdf, cell, b):
     plt.close(fig)
 
 
+# first 12-cell PTATO run (20261204) refitted with Dioscuri 1.1.0 and re-filtered with the real ptatoCutoff.R /
+# ptatoFilter.R; quoted, not computed here. cell: (single prior, CT_CpG, CT_other, other, supported single, context,
+# PASS single, context)
+CTX12 = [('BA69', .869, .786, .914, .796, 3, 4, 242, 242), ('BA74', .872, .782, .908, .839, 9, 10, 344, 343),
+         ('BA75', .814, .583, .880, .758, 28, 31, 263, 262), ('BA79', .882, .728, .829, .957, 11, 22, 358, 363),
+         ('BA87', .326, .145, .661, .098, 850, 828, 3736, 3689), ('BA88', .322, .215, .621, .113, 880, 886, 3748, 3745),
+         ('BA90', .297, .140, .636, .087, 1006, 1006, 3776, 3774), ('BAB3', .357, .199, .679, .091, 1018, 956, 3950, 3825),
+         ('BAH4', .259, .122, .616, .073, 1291, 1291, 4845, 4843), ('BAI4', .224, .104, .546, .070, 1280, 1274, 4847, 4846),
+         ('BAI7', .258, .119, .619, .063, 1220, 1221, 4680, 4678), ('BAJ2', .222, .105, .548, .073, 1185, 1186, 4620, 4618)]
+GROUP_STYLE = (('CT_CpG', 'C>T at CpG', '#1f6fb2'), ('CT_other', 'C>T elsewhere', '#c0392b'), ('other', 'All other SNVs', '#9e9e9e'))
+
+
+def page_context(pdf, nz, models):
+    fig = plt.figure(figsize=(16.5, 10.2))
+    title(fig, 'New in 1.1.0: separate artefact priors for C>T',
+          'Most PTA artefacts are C>T, so a C>T candidate is more likely an artefact before its reads are looked at. '
+          'The share of artefacts is now learned per cell for three classes of SNV.')
+    ax = fig.add_axes([0.06, 0.48, 0.55, 0.35])
+    xs = np.arange(len(CTX12))
+    for k, (_, lab, colr) in enumerate(GROUP_STYLE):
+        ax.bar(xs + (k - 1) * 0.26, [c[2 + k] for c in CTX12], width=0.25, color=colr, label=lab)
+    ax.plot(xs, [c[1] for c in CTX12], 'o', color=INK, ms=5, label='Single prior (1.0.0)')
+    ax.set_xticks(xs)
+    ax.set_xticklabels([c[0] for c in CTX12], fontsize=8.5)
+    ax.set_ylim(0, 1.2)
+    ax.set_yticks([0, 0.25, 0.5, 0.75, 1])
+    ax.set_ylabel('Learned artefact prior', fontsize=9.5)
+    ax.set_xlabel('Cell (BA69-BA79: healthy B cells; the rest: blasts)', fontsize=9.5)
+    ax.legend(fontsize=8.5, frameon=False, loc='upper right', ncol=2)
+    style(ax)
+    panel_title(ax, 'A. Priors learned in 12 cells')
+    ax = fig.add_axes([0.69, 0.48, 0.28, 0.35])
+    blast = next(c for c in CTX12 if c[0] == 'BAH4')
+    snv = models['SNV']
+    ns = list(range(1, 21))
+    lls = [dioscuri.candidate_logliks([(a, 0, 0, 0, 0.02)], nz, snv['phis']) for a in ns]
+    for k, (_, lab, colr) in enumerate(GROUP_STYLE):
+        ax.plot(ns, [dioscuri.artefact_posterior(x, snv, blast[2 + k])[0] for x in lls], color=colr, lw=2.2, label=lab)
+    ax.plot(ns, [dioscuri.artefact_posterior(x, snv, blast[1])[0] for x in lls], color=INK, lw=1.4, ls='--',
+            label='Single prior')
+    ax.set_yscale('log')
+    ax.set_xlim(1, 20)
+    ax.set_xlabel('ALT fragments, no REF, on the mutated haplotype', fontsize=9.5)
+    ax.set_ylabel('Probability of an artefact', fontsize=9.5)
+    ax.legend(fontsize=8.5, frameon=False, loc='lower left')
+    style(ax)
+    panel_title(ax, 'B. Same reads, different class (priors of BAH4)')
+    fig.text(0.06, 0.36,
+             'Model\n'
+             '- As before, but π depends on the class g of the SNV: C>T at a CpG site, any other C>T, or any other '
+             'substitution (pyrimidine strand; needs --reference).\n'
+             '- The φ distribution and the purity are shared. The three π and φ are fitted together by EM; purity is '
+             'taken from the single-prior fit.\n'
+             '- Each π_g is pulled towards the cell\'s single prior with the weight of %d candidates: '
+             'π_g = (expected artefacts + %d π) / (n_g + %d).\n'
+             '- Indels keep the single prior. DS and "contradicted" (DS < 1) do not depend on any prior.\n\n'
+             'What the cells show\n'
+             '- Blasts: C>T outside CpG is far more often an artefact (0.55-0.68) than C>T at CpG (0.10-0.22) or other '
+             'SNVs (0.06-0.11). The single prior (0.22-0.36) is a compromise.\n'
+             '- Healthy B cells: most candidates are artefacts in every class (0.58-0.96), so the split changes little. '
+             'CpG groups there are small (25-35 candidates).' % ((dioscuri.PRIOR_STRENGTH,) * 3),
+             fontsize=10, color=INK, va='top', linespacing=1.55)
+    footer(fig, 'A: first 12-cell run (20261204) refitted with 1.1.0; the single-prior refit reproduced that run\'s classes '
+                'exactly. B: likelihoods of the example cell of pages 2-3, one clean haplotype block (w = 0.02).')
+    pdf.savefig(fig)
+    plt.close(fig)
+
+
+def page_context_effect(pdf):
+    fig = plt.figure(figsize=(16.5, 10.2))
+    title(fig, 'What the C>T priors change, and what to keep in mind',
+          'PASS calls of PTATO with each prior: the PTAprob cutoff re-learned from the Dioscuri classes, then the '
+          'PASS rule applied.')
+    ax = fig.add_axes([0.06, 0.5, 0.5, 0.32])
+    xs = np.arange(len(CTX12))
+    diff = [c[8] - c[7] for c in CTX12]
+    ax.bar(xs, diff, color=[INK] * len(diff), width=0.6)
+    for x, d in zip(xs, diff):
+        ax.text(x, d - 3 if d < 0 else d + 3, '%+d' % d, ha='center', va='top' if d < 0 else 'bottom', fontsize=8.5)
+    ax.axhline(0, color=INK, lw=1)
+    ax.set_xticks(xs)
+    ax.set_xticklabels(['%s\n%d' % (c[0], c[7]) for c in CTX12], fontsize=8)
+    ax.set_ylim(min(diff) - 22, 22)
+    ax.set_ylabel('Change in PASS SNVs', fontsize=9.5)
+    ax.set_xlabel('Cell, with its PASS SNVs under the single prior', fontsize=9.5)
+    style(ax)
+    panel_title(ax, 'A. Change per cell: 35,409 -> 35,228 PASS SNVs (-0.5%)')
+    table = ['PASS calls, 8 related blasts (autosomes)',
+             '',
+             '%-22s %8s %9s %8s' % ('', 'single', 'context', 'change'),
+             '%-22s %8d %9d %8d' % ('Shared by >= 4 cells', 3468, 3466, -2),
+             '%-22s %8d %9d %8d' % ('Private to one cell', 8775, 8657, -118),
+             '',
+             'C>T outside CpG among',
+             '%-22s %7.1f%% %8.1f%%' % ('  shared calls', 11.0, 11.0),
+             '%-22s %7.1f%% %8.1f%%' % ('  private calls', 49.1, 48.5)]
+    fig.text(0.61, 0.82, '\n'.join(table), family='monospace', fontsize=10, color=INK, va='top', linespacing=1.5)
+    fig.text(0.06, 0.4,
+             'Reading this\n'
+             '- The calls removed are almost all private ones, which are the ones suspected to be artefacts. Shared '
+             'calls are kept.\n'
+             '- The effect is small. Private calls still carry about 4.4 times the share of non-CpG C>T of shared calls: '
+             'this does not remove the artefact excess.\n'
+             '- Most of the change is in two cells, where the PTAprob cutoff moved too (BA87 0.556 -> 0.551, BAB3 0.531 -> '
+             '0.521) and so removed a few calls of other classes.\n\n'
+             'Cautions\n'
+             '- Real C>T mutations outside CpG (a treatment or other late process) now need more linked-read evidence. '
+             'Signature results then depend partly on this assumption.\n'
+             '- PTAprob already uses the sequence context, and the classes are the labels for its cutoff: context now '
+             'enters at both places.\n'
+             '- The signature check (page 4, QC panel D) keeps using the single-prior values, so that it stays '
+             'independent of the substitution.\n\n'
+             'Choosing\n'
+             '- --artefact-prior context (default) or single; PTATO: thresholds.ini [Dioscuri] artefact_prior.\n'
+             '- Both are always written: VCF DSPS / DSCS (single) and DSPX / DSCX (context); DSP / DSC are the chosen '
+             'one. PTATO\'s annotated VCFs: DIOSCURI_*_SINGLE / _CONTEXT.\n'
+             '- PASS and the PTAprob cutoff follow the chosen prior only.',
+             fontsize=10, color=INK, va='top', linespacing=1.5)
+    footer(fig, 'First 12-cell run (20261204), same inputs for both; refit from the Dioscuri tables, not from the BAMs. '
+                'Private: PASS in one cell and not a candidate in any other. Numbers quoted, not computed by this script.')
+    pdf.savefig(fig)
+    plt.close(fig)
+
+
 def page_next(pdf):
     fig = plt.figure(figsize=(16.5, 10.2))
     title(fig, 'What the tests showed, and the limits',
@@ -549,7 +674,8 @@ def page_next(pdf):
              'its haplotype\'s copies and looks like an artefact.\n'
              '   Give the regions with --cnv-table: required for cells that carry such events (otherwise they bias the '
              'model of the whole cell).\n'
-             '3. One φ distribution, one prior and one purity per cell: no dependence on depth, context or region.\n'
+             '3. One φ distribution and one purity per cell; the prior depends only on the substitution class (page 6), not on '
+             'depth or region.\n'
              '4. Only about 30% of the candidates have a linked germline het and can be scored.\n'
              '5. Depth matters: a 12.9X blast was limited by its evidence (supported 85% with the table).\n\n'
              'Open\n\n'
@@ -567,7 +693,7 @@ def main():
     ap.add_argument('--run', default=os.path.join(DEFAULT_BASE, 'analysis', 'runs', 'D_default'))
     ap.add_argument('--cell', default='PQD6GTDBBAE9')
     ap.add_argument('--signatures', default=os.path.join(DEFAULT_BASE, 'signatures_PQD6.tsv'))
-    ap.add_argument('--out', default=os.path.join(DOCS, 'method', 'Dioscuri_1.0.0_artefact_model.pdf'))
+    ap.add_argument('--out', default=os.path.join(DOCS, 'method', 'Dioscuri_1.1.0_artefact_model.pdf'))
     a = ap.parse_args()
     cfg, nz, rows, models, burden = prepare(a.run, a.cell)
     sc = snv_candidates(rows)
@@ -579,6 +705,8 @@ def main():
         page_signatures(pdf, a.cell, sc, sf)
         if burden:
             page_burden(pdf, a.cell, burden)
+        page_context(pdf, nz, models)
+        page_context_effect(pdf)
         page_next(pdf)
     print(a.out)
     print('SNV model: prior %.3f mean phi %.3f; candidates %d; expected true %.1f' % (

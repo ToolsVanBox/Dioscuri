@@ -49,7 +49,7 @@ REGION_ORDER = ('normal', 'cnLOH', 'gain', 'deletion')
 REGION_LABEL = {'normal': 'CN 2', 'cnLOH': 'Copy-neutral\nLOH', 'gain': 'Gain\n(CN 3)',
                 'deletion': 'Deletion\n(CN 1)'}
 EXPECTED_BURDEN = (100, 200)      # the expectation for a ~4-year-old untreated B cell used in this test (cells_summary)
-SIG_FLOOR = (0.17, 0.15, 0.19)    # PTA_f_proposed share of true mutations (blast truth set; previous round)
+SIG_FLOOR = (0.17, 0.15, 0.19)    # PTA_schweigkofler share of true mutations (blast truth set; previous round)
 
 
 # ------------------------------------------------------------------------------------------------------ loading
@@ -678,7 +678,7 @@ def page_oldptato(pdf, d):
 def page_signatures_burden(pdf, d):
     fig = plt.figure(figsize=(11.69, 8.27))
     title(fig, 'Signatures and burden',
-          'A: share of the PTA artefact signature (PTA_f_proposed) in the 96-channel profile of each P_artefact band, '
+          'A: share of the PTA artefact signature (PTA_schweigkofler) in the 96-channel profile of each P_artefact band, '
           'fitted together with the true signatures of the dataset (90% bootstrap interval). The floor: the same share '
           'measured on the blast truth set (true mutations, 0.17).')
     ax = fig.add_axes([0.06, 0.36, 0.42, 0.45])

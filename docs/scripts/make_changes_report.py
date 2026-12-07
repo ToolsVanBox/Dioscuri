@@ -15,8 +15,8 @@ DOCS = os.path.dirname(HERE)                          # docs
 ROOT = os.path.dirname(DOCS)                          # the repo (dioscuri.py)
 os.environ.setdefault('MPLCONFIGDIR', os.path.join(os.environ.get('TMPDIR', '/tmp'), 'dioscuri_mpl'))
 
-UPDATED = '2026-12-01'
-DIOSCURI = 'Dioscuri 1.0.0'
+UPDATED = '2026-12-07'
+DIOSCURI = 'Dioscuri 1.1.0'
 WALKER3 = 'Walker 3.0.0 (corrected)'
 DONE, PLANNED, NA = 'fixed', 'planned', '-'
 
@@ -70,13 +70,15 @@ METHODS = [
     ('Fixed error rates', 'Noise model per cell (clean / noisy loci, by depth and distance) plus gHet QC', 'done'),
     ('Artefacts on half the copies, equal priors',
      'phi distribution (0.1-0.8) and artefact prior learned per cell: P_artefact', 'done'),
+    ('No account of the mutation type', 'Separate artefact priors for C>T at CpG, other C>T and other SNVs (1.1.0)',
+     'done'),
     ('No check for mixed cells', 'Admixture: per-cell purity in the model, QC warning at >= 3%', 'done'),
     ('Fixed WS thresholds', 'Classes per cell: supported = expected FDR <= 0.1 (VCF DSC)', 'done'),
     ('No copy-number awareness', 'Optional per-cell copy-number / LOH table (--cnv-table)', 'done'),
     ('No burden estimate', 'LiRA-style burden with a posterior-weighted estimate', 'done'),
     ('No QC', 'QC report incl. signature check with the signature floor', 'done'),
     ('-', 'Validation on the 8-cell test with Dioscuri 1.0.0 (blast truth set)', 'pending re-run'),
-    ('-', 'PTATO_v2 module switched from Walker to Dioscuri', 'after the re-run'),
+    ('-', 'PTATO_v2 module switched from Walker to Dioscuri', 'done'),
 ]
 
 

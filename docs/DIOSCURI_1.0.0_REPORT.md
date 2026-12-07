@@ -168,8 +168,8 @@ likely to be an artefact as a true mutation. On the test cell neither held (sign
   (8 extra parameters). Indels: π = 0.98, φ mostly 0.3-0.4. Expected true mutations among the 712 scored candidate
   SNVs: 143. WS >= 10 (101 SNVs): expected FDR 0.23; P_artefact <= 0.1: 15 SNVs, expected FDR 0.07. Burden weighted by
   1 - P_artefact: 610 (95% 447-797) vs 804 pooled.
-- **Calibration against signatures** (NNLS: PTA_f_proposed + the dataset signatures SBS1, SBSblood, SBS17a/b,
-  SBS18, SBS37, SBS86, SBS87; SBS30 left out because its cosine with PTA_f_proposed is 0.89): the artefact share
+- **Calibration against signatures** (NNLS: PTA_schweigkofler + the dataset signatures SBS1, SBSblood, SBS17a/b,
+  SBS18, SBS37, SBS86, SBS87; SBS30 left out because its cosine with PTA_schweigkofler is 0.89): the artefact share
   falls with P_artefact (0.59 / 0.86 / 0.86 / 0.93 / 0.92 for P < 0.2 / 0.2-0.5 / 0.5-0.9 / 0.9-0.99 / >= 0.99;
   WS >= 10: 0.74), so the model points the right way. In the lowest band it is above the model (0.59 vs 0.12):
   artefacts on (nearly) all copies of their haplotype look exactly like true mutations, so P_artefact and its FDR
@@ -197,7 +197,7 @@ After the 8-cell test (PQD6: 4 diagnosis B cells, 4 chemo-relapse blasts; `~/PTA
   mutations supported in the three pure blasts (59% in the admixed one), 5-25 supported SNVs per B cell; contradicted
   (DS < 1) 1-3% of true mutations. A fixed DS threshold was not portable (DS >= 10: expected FDR 0.03-0.05 in blasts,
   0.29-0.45 in B cells).
-- **Copy-number table** (optional), **signature floor**: the PQD6 truth set fits as 0.16-0.18 PTA_f_proposed, so
+- **Copy-number table** (optional), **signature floor**: the PQD6 truth set fits as 0.16-0.18 PTA_schweigkofler, so
   signature-based artefact shares carry a floor of ~0.17.
 - Final numbers after the re-run of the 8 cells with Dioscuri 1.0.0.
 

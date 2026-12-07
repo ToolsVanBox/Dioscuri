@@ -1,0 +1,24 @@
+# Singularity / Apptainer build of the Dioscuri 1.1.0 image, the same steps as the Dockerfile (keep the two in step).
+# From this folder:  singularity build --fakeroot <name>.img dioscuri.def
+Bootstrap: docker
+From: python:3.12-slim
+
+%files
+    requirements.txt  /dioscuri/requirements.txt
+    dioscuri.py       /dioscuri/dioscuri.py
+    dioscuri_batch.py /dioscuri/dioscuri_batch.py
+    README.md         /dioscuri/README.md
+    CHANGELOG.md      /dioscuri/CHANGELOG.md
+    LICENSE           /dioscuri/LICENSE
+
+%post
+    # procps: 'ps' is needed by Nextflow for task metrics
+    apt-get update && apt-get install -y --no-install-recommends procps && rm -rf /var/lib/apt/lists/*
+    pip install --no-cache-dir -r /dioscuri/requirements.txt
+    chmod +x /dioscuri/dioscuri.py /dioscuri/dioscuri_batch.py
+    python /dioscuri/dioscuri.py --version
+    python /dioscuri/dioscuri_batch.py --help > /dev/null
+
+%environment
+    export PATH="/dioscuri:$PATH"
+    export MPLCONFIGDIR=/tmp/dioscuri_mpl

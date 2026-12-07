@@ -599,7 +599,7 @@ def page_signatures(pdf, A, D, chans, sigs, cosmic, art_name):
              'artefact model and per-cell FDR classes; see docs/results/Dioscuri_1.0.0_PQD6_8cell_report.pdf.',
              fontsize=9.5, color=INK, linespacing=1.5)
     footer(fig, 'NNLS fit of each group\'s 96-channel profile to [%s + the dataset signatures]; SBS30 left out '
-                '(cosine 0.89 with PTA_f_proposed). Indicative only (one cell, small groups; depends on the artefact '
+                '(cosine 0.89 with PTA_schweigkofler). Indicative only (one cell, small groups; depends on the artefact '
                 'signature chosen). SNVs only.' % art_name)
     pdf.savefig(fig)
     plt.close(fig)
@@ -614,7 +614,7 @@ def main():
     ap.add_argument('--signatures', default=os.path.join(DEFAULT_BASE, 'extra_signatures.tsv'))
     ap.add_argument('--cosmic', default=os.path.join(DEFAULT_BASE, 'signatures_PQD6.tsv'),
                     help='TSV with the true-mutation signatures (TRUE_SET columns)')
-    ap.add_argument('--artefact-signature', default='PTA_f_proposed')
+    ap.add_argument('--artefact-signature', default='PTA_schweigkofler')
     ap.add_argument('--chrom', default=None, help='chromosome for page 2 (default: the one with most candidates)')
     ap.add_argument('--out', default=os.path.join(DOCS, 'walker_2.2.0', 'Walker_2.2.0_coverage_imbalance.pdf'))
     a = ap.parse_args()

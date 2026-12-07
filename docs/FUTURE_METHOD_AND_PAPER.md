@@ -47,7 +47,7 @@ Evidence from the test cell (D_default QC report, `walker.pairs.txt`, signature 
    - Impact check (re-scoring the 848 scored candidates): supported stable (104-108); 70-107 intermediates (mostly
      1 REF fragment) move to contradicted.
 2. **Learned PTA artefact model + honest error rate for "supported".** Fixed φ = 0.5 and equal priors make WS
-   over-confident: with ε 0.0445, 4 clean fragments give WS 11.6, 7-8 give ~20-22. Signature fits (PTA_f_proposed vs
+   over-confident: with ε 0.0445, 4 clean fragments give WS 11.6, 7-8 give ~20-22. Signature fits (PTA_schweigkofler vs
    COSMIC SBS1/5/9, NNLS) by WS band: < 1: ~0.98 artefact; 1-3: ~1.0; 3-10: ~0.96; **10-20: 0.83**; >= 20 (n = 17):
    0.37; unscored: 0.98. The 2.2.0 "true" set (WS >= 1000) was 0.86 artefact-like. (Recomputed 2026-12-01 with the
    dataset signatures SBS1, SBSblood, SBS17a/b, SBS18, SBS37, SBS86, SBS87 - no SBS30, cosine 0.89 with PTA: 10-20
