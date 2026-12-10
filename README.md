@@ -210,6 +210,9 @@ reach of a gHet, so the unscored class still contains artefacts; the mixture est
 supported and contradicted profiles represent true mutations and artefacts.
 
 Every candidate is scored only for cells in which it is heterozygous (GT); MNVs and symbolic alleles are not scored.
+In a multi-allelic record a cell is scored for the ALT allele it carries (GT 0/k: ALT k, its VAF from AD); cells
+with two ALT alleles (e.g. 1/2) are not scored. An insertion read counts as ALT only if every inserted base has at
+least `--min-bq`; a read with an insertion and a deletion side by side counts as another allele.
 gHets are biallelic SNVs, heterozygous in the gHet sample.
 
 ## Outputs
@@ -264,8 +267,8 @@ FDR threshold; classes and the copy-number table on the fixtures. Batch report: 
 ## Container
 
 ```
-docker build -t dioscuri:1.1.0 .
-docker run --rm dioscuri:1.1.0 python /dioscuri/dioscuri.py --version
+docker build -t dioscuri:1.1.1 .
+docker run --rm dioscuri:1.1.1 python /dioscuri/dioscuri.py --version
 ```
 
 The image has no ENTRYPOINT (needed for Nextflow with Docker / Google Batch).

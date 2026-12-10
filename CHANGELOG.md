@@ -2,6 +2,29 @@
 
 The changes from Walker 2.2.0, as tables (bugs, method), are in `docs/CHANGES.md`. This file is the development log.
 
+## Dioscuri 1.1.1 (2026-12-10)
+
+Bug fixes from the code review of 1.1.0 (`audit/Dioscuri/dioscuri_code_review.md`, findings A-D and F; B only in
+part; E was not a bug: a read covering a gHet in the window overlaps the fetch window; G, H and the tidy-ups left for
+later).
+- **FORMAT/AD as a single number** (header `Number=1`) no longer stops the run with a TypeError: VAF is NA there.
+- **`--cnv-table`**: a row without a value for sample/chrom/start/end stops the run with its line number (was a
+  KeyError traceback); fields are stripped. Windows line ends and blank lines were already handled (Python's universal
+  newlines), contrary to the review; a test now covers them.
+- **Multi-allelic somatic records**: a cell with GT 0/k is scored for ALT k (was always the first ALT: reads with the
+  cell's allele counted as "other"); its context, VAF (AD[k]), INFO `--known-info` value and the TXT `alt` column
+  follow the same allele, which is trimmed to its minimal form. Cells with two ALT alleles (e.g. 1/2) are not scored.
+  Biallelic records are handled as before.
+- **Indel reads**: an insertion read counts as ALT (or as another insertion) only if every inserted base has at least
+  `--min-bq`, else the read is not counted, as for SNV bases (was: the anchor base only). An insertion and a deletion
+  side by side in the CIGAR (e.g. `10M1I1D10M`) count as another allele (was: the first of the two).
+- **`--signatures` / `--signature-check` without `--reference`**: a warning that the signature pages and check are
+  left out (was silent).
+- Results: unchanged for biallelic records, except indel candidates with insertion reads whose inserted bases are below
+  `--min-bq` (fewer ALT reads; can lower DS) and reads with adjacent insertion + deletion. Checked: tests (55, 7 new,
+  including a multi-allelic copy of the fixtures that scores exactly as the biallelic one); TXT and VCF identical to
+  1.1.0 on the fixtures (default, `--reference`, phased with `--min-bq 30`).
+
 ## Dioscuri 1.1.0 (2026-12-07)
 
 - **Context priors**: `--artefact-prior context` (new default) learns the artefact prior per cell for C>T at CpG, other

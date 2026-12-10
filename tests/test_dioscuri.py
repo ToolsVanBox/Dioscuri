@@ -328,6 +328,104 @@ class TestScoring(unittest.TestCase):
         self.assertEqual(bins[-1][2], dioscuri.MAX_POS)
 
 
+def _aligned(cigar, quals, start0=100, seq=None):
+    """A mapped pysam read for ReadView tests (cigar string, per-base qualities)."""
+    import pysam
+    header = pysam.AlignmentHeader.from_dict({'SQ': [{'SN': '1', 'LN': 10000}]})
+    a = pysam.AlignedSegment(header)
+    a.query_name = 'r'
+    a.reference_id = 0
+    a.reference_start = start0
+    a.mapping_quality = 60
+    a.cigarstring = cigar
+    a.query_sequence = seq or 'A' * len(quals)
+    a.query_qualities = pysam.qualitystring_to_array(''.join(chr(q + 33) for q in quals))
+    return a
+
+
+class TestInputs(unittest.TestCase):
+    """1.1.1: AD as a single number, the copy-number table, multi-allelic records, indel reads."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='dioscuri_inputs_')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def records(self, lines, info='##INFO=<ID=GNOMAD_COMMON,Number=A,Type=Integer,Description="c">'):
+        import pysam
+        path = os.path.join(self.tmp, 'v.vcf')
+        with open(path, 'w') as f:
+            f.write('##fileformat=VCFv4.2\n##contig=<ID=1,length=10000>\n%s\n'
+                    '##FORMAT=<ID=GT,Number=1,Type=String,Description="g">\n'
+                    '#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tC\n' % info)
+            for line in lines:
+                f.write(line + '\n')
+        return list(pysam.VariantFile(path))
+
+    def test_allele_vaf(self):
+        self.assertIsNone(dioscuri.allele_vaf(15))              # header Number=1, one value: was a TypeError
+        self.assertIsNone(dioscuri.allele_vaf((15,)))
+        self.assertIsNone(dioscuri.allele_vaf(None))
+        self.assertIsNone(dioscuri.allele_vaf((None, 3)))
+        self.assertIsNone(dioscuri.allele_vaf((0, 0)))
+        self.assertAlmostEqual(dioscuri.allele_vaf((6, 6)), 0.5)
+        self.assertAlmostEqual(dioscuri.allele_vaf((6, 2, 4), 2), 4 / 12)
+
+    def test_het_alt_index(self):
+        for gt, k in (((0, 1), 1), ((1, 0), 1), ((0, 2), 2), ((2, 0), 2), ((1, 2), None), ((0, 0), None),
+                      ((1, 1), None), (None, None), ((0, None), None), ((1,), None)):
+            self.assertEqual(dioscuri.het_alt_index(gt), k, gt)
+
+    def test_variant_info_multiallelic(self):
+        recs = self.records(['1\t10\t.\tA\tG\t.\tPASS\t.\tGT\t0/1',
+                             '1\t20\t.\tC\tA,T\t.\tPASS\tGNOMAD_COMMON=0,1\tGT\t0/2',
+                             '1\t30\t.\tACG\tA,ACGG\t.\tPASS\t.\tGT\t0/2',
+                             '1\t40\t.\tAC\tGC\t.\tPASS\t.\tGT\t0/1'])
+        v = dioscuri.variant_info(recs[0])
+        self.assertEqual((v['kind'], v['alt'], v['pos0']), ('SNV', 'G', 9))
+        v = dioscuri.variant_info(recs[1], 2)
+        self.assertEqual((v['kind'], v['ref'], v['alt']), ('SNV', 'C', 'T'))
+        self.assertFalse(dioscuri.is_known(recs[1], 'GNOMAD_COMMON', 1))
+        self.assertTrue(dioscuri.is_known(recs[1], 'GNOMAD_COMMON', 2))
+        v = dioscuri.variant_info(recs[2], 1)
+        self.assertEqual((v['kind'], v['indel_len'], v['pos0']), ('indel', -2, 29))
+        v = dioscuri.variant_info(recs[2], 2)       # ACG > ACGG = C > CG one base on: insertion of G
+        self.assertEqual((v['kind'], v['ref'], v['alt'], v['indel_len'], v['pos0']), ('indel', 'C', 'CG', 1, 30))
+        v = dioscuri.variant_info(recs[3])          # biallelic records are taken as they are (as in 1.1.0)
+        self.assertEqual(v['kind'], None)
+
+    def test_cnv_table_line_ends(self):
+        path = os.path.join(self.tmp, 'cnv.tsv')
+        with open(path, 'w', newline='') as f:
+            f.write('start\tend\tcopy_number\tsample\tchrom\r\n10\t20\t3\tCELL\tchr1\r\n\r\n'
+                    '30\t40\t2\tCELL\tchr1\r\n50\t60\t1\tCELL\tchr2\r\n\n')
+        cnv = dioscuri.load_cnv_table(path, ['CELL'])
+        self.assertEqual(cnv, {'CELL': {'chr1': [(10, 20, 'CN3')], 'chr2': [(50, 60, 'CN1')]}})
+        self.assertEqual(dioscuri.cnv_label(cnv, 'CELL', 'chr1', 15), 'CN3')
+        with open(path, 'w') as f:
+            f.write('sample\tchrom\tstart\tend\nCELL\t1\t10\n')
+        with self.assertRaises(SystemExit) as e:
+            dioscuri.load_cnv_table(path, ['CELL'])
+        self.assertIn('no value for end', str(e.exception))
+
+    def test_indel_after(self):
+        # 10M2I10M: the insertion after reference position 109
+        hi = [40] * 22
+        rv = dioscuri.ReadView(_aligned('10M2I10M', hi))
+        self.assertEqual(rv.indel_after(109, 20), (2, 40))
+        self.assertEqual(rv.indel_after(105, 20), (0, 40))
+        low = [40] * 10 + [40, 10] + [40] * 10      # one inserted base below min_bq: not observed
+        self.assertIsNone(dioscuri.ReadView(_aligned('10M2I10M', low)).indel_after(109, 20))
+        self.assertEqual(dioscuri.ReadView(_aligned('10M2I10M', low)).indel_after(109, 0), (2, 40))
+        self.assertEqual(dioscuri.ReadView(_aligned('10M2D10M', [40] * 20)).indel_after(109, 20), (-2, 40))
+        for cigar, n in (('10M1I1D10M', 21), ('10M1D1I10M', 21), ('10M2I3D10M', 22)):
+            rv = dioscuri.ReadView(_aligned(cigar, [40] * n))
+            self.assertEqual(rv.indel_after(109, 20), (dioscuri.INDEL_COMPLEX, 40), cigar)
+            var = {'is_snv': False, 'pos0': 109, 'indel_len': 1}
+            self.assertEqual(dioscuri.somatic_class(rv, var, 20), (dioscuri.S_OTHER, 40), cigar)
+
+
 @unittest.skipUnless(HAVE_TOOLS, 'samtools/bgzip/tabix not found')
 class TestFixtures(unittest.TestCase):
     @classmethod
@@ -673,6 +771,62 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(int(qc['candidates_in_cnv_regions']), 1 if s1['candidate'] == 'yes' else 0)
         self.assertEqual(int(qc['cnv_regions']), 1)
         self.assertTrue(0 <= float(qc['purity_admixture']) <= 0.2)
+
+    def test_multiallelic_scores_the_cells_allele(self):
+        """Every candidate rewritten as ALT=decoy,alt with GT 0/2: the same scores as the biallelic records (1/2 cells:
+        test_het_alt_index)."""
+        import gzip
+        src = os.path.join(self.fx, 'somatic.vcf.gz')
+        out_dir = os.path.join(self.tmp, 'multi_in')
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, 'somatic.vcf')
+        alts = {}
+        with gzip.open(src, 'rt') as f, open(path, 'w') as o:
+            for line in f:
+                if line.startswith('#'):
+                    o.write(line)
+                    continue
+                x = line.rstrip('\n').split('\t')
+                ref, alt = x[3], x[4]
+                alts[int(x[1])] = alt
+                decoy = make_fixtures.other_base(ref[0], 2) + ref[1:]
+                if decoy == alt:
+                    decoy = make_fixtures.other_base(ref[0], 3) + ref[1:]
+                x[4] = decoy + ',' + alt
+                if x[7].startswith('GNOMAD_COMMON='):
+                    x[7] = 'GNOMAD_COMMON=0,' + x[7].split('=')[1]
+                gt_n, gt_c = x[9].split(':'), x[10].split(':')
+                x[9] = '0/0:%s,0,%s' % (gt_n[1].split(',')[0], gt_n[1].split(',')[1])
+                x[10] = '0/2:%s,0,%s' % (gt_c[1].split(',')[0], gt_c[1].split(',')[1])
+                o.write('\t'.join(x) + '\n')
+        subprocess.run(['bgzip', '-f', path], check=True)
+        subprocess.run(['tabix', '-f', '-p', 'vcf', path + '.gz'], check=True)
+        base = read_txt(self.run_dioscuri('default') + '.dioscuri.txt')
+        prefix = os.path.join(self.tmp, 'multi', 'CELL')
+        os.makedirs(os.path.dirname(prefix), exist_ok=True)
+        cmd = [sys.executable, DIOSCURI, '-g', os.path.join(self.fx, 'germline.vcf.gz'), '-s', path + '.gz',
+               '-b', os.path.join(self.fx, 'cell.bam'), '-o', prefix, '-t', '2', '-f', 'txt'] + TEST_OPTS
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        multi = read_txt(prefix + '.dioscuri.txt')
+        self.assertEqual(set(multi), set(base))
+        for pos, r in base.items():
+            m = multi[pos]
+            self.assertEqual(m['alt'], alts[pos], pos)
+            for k in r:
+                if k != 'alt':
+                    self.assertEqual(m[k], r[k], (pos, k))
+
+    def test_signatures_without_reference_warns(self):
+        out = os.path.join(self.tmp, 'sig_noref')
+        os.makedirs(out, exist_ok=True)
+        cmd = [sys.executable, DIOSCURI, '-g', os.path.join(self.fx, 'germline.vcf.gz'),
+               '-s', os.path.join(self.fx, 'somatic.vcf.gz'), '-b', os.path.join(self.fx, 'cell.bam'),
+               '-o', os.path.join(out, 'CELL'), '-f', 'txt', '--signatures',
+               os.path.join(self.fx, 'signatures.tsv')] + TEST_OPTS
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('--signatures and --signature-check need --reference', p.stderr)
 
     def contig(self):
         with open(os.path.join(self.fx, 'ref.fa')) as f:

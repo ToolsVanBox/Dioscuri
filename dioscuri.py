@@ -36,7 +36,7 @@ from array import array
 
 import pysam
 
-__version__ = '1.1.0'
+__version__ = '1.1.1'
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Constants
@@ -47,6 +47,7 @@ CIGAR_DEL = 2
 CIGAR_REFSKIP = 3
 CIGAR_SOFTCLIP = 4
 CIGAR_HARDCLIP = 5
+INDEL_COMPLEX = 'complex'   # ReadView.indel_after: insertion and deletion side by side (counted as another allele)
 
 # Somatic allele classes (lower case) and gHet allele classes (upper case)
 S_REF, S_ALT, S_OTHER = 'r', 'a', 'o'
@@ -385,8 +386,9 @@ class ReadView:
     def indel_after(self, pos0, min_bq):
         """
         (indel length, base quality) for the event directly after reference position pos0: >0 insertion, <0 deletion,
-        0 none; None when the read does not align pos0, the base quality is low, or the read ends / is clipped at pos0
-        (the event after pos0 cannot be seen).
+        0 none, INDEL_COMPLEX for an insertion and a deletion side by side; None when the read does not align pos0, the
+        base quality at pos0 or of an inserted base is low, or the read ends / is clipped at pos0 (the event after pos0
+        cannot be seen).
         """
         rpos = self.start
         qpos = 0
@@ -404,10 +406,17 @@ class ReadView:
                     if i + 1 >= len(ops):
                         return None
                     nop, nlen = ops[i + 1]
-                    if nop == CIGAR_INS:
+                    if nop in (CIGAR_INS, CIGAR_DEL):
+                        # an insertion and a deletion side by side (e.g. 10M1I1D10M): a complex event, not the
+                        # candidate's indel and not REF
+                        if i + 2 < len(ops) and ops[i + 2][0] in (CIGAR_INS, CIGAR_DEL):
+                            return INDEL_COMPLEX, bq
+                        if nop == CIGAR_DEL:
+                            return -nlen, bq
+                        # every inserted base must pass min_bq, as the base of an SNV (else: not observed)
+                        if quals is not None and min(quals[q + 1:q + 1 + nlen], default=0) < min_bq:
+                            return None
                         return nlen, bq
-                    if nop == CIGAR_DEL:
-                        return -nlen, bq
                     if nop in (CIGAR_SOFTCLIP, CIGAR_HARDCLIP, CIGAR_REFSKIP):
                         return None
                     return 0, bq
@@ -488,21 +497,24 @@ def sbs96_context(fasta, chrom, pos0, ref, alt):
     return '%s[%s>%s]%s' % (tri[0], ref, alt, tri[2])
 
 
-def is_known(rec, key):
-    """INFO/<key> >= 1 for the first ALT allele (e.g. GNOMAD_COMMON from the gnomAD annotation step)."""
+def is_known(rec, key, k=1):
+    """INFO/<key> >= 1 for ALT allele k (e.g. GNOMAD_COMMON from the gnomAD annotation step; a single value applies to
+    every allele)."""
     if not key or key not in rec.info:
         return False
     v = rec.info[key]
-    v = v[0] if isinstance(v, (tuple, list)) else v
+    if isinstance(v, (tuple, list)):
+        v = v[k - 1] if len(v) >= k else (v[0] if len(v) == 1 else None)
     try:
         return v is not None and float(v) >= 1
     except (TypeError, ValueError):
         return False
 
 
-def is_candidate(rec, call, known_key=None):
-    """FILTER PASS (or empty), not a known population variant, and, if present, the cell's FORMAT/FT PASS (or empty)."""
-    if is_known(rec, known_key):
+def is_candidate(rec, call, known_key=None, k=1):
+    """FILTER PASS (or empty), not a known population variant (ALT allele k), and, if present, the cell's FORMAT/FT
+    PASS (or empty)."""
+    if is_known(rec, known_key, k):
         return False
     filters = list(rec.filter.keys())
     if filters and filters != ['PASS']:
@@ -1248,13 +1260,33 @@ def apply_classes(rows, models, cfg):
 # ---------------------------------------------------------------------------------------------------------------------
 # Pass 2: score the somatic candidates
 # ---------------------------------------------------------------------------------------------------------------------
-def variant_info(rec):
+def het_alt_index(gt):
+    """k for a het genotype REF/ALT k (0/k, k/0, phased or not), the ALT allele the cell carries; None otherwise (e.g.
+    1/2: both haplotypes carry an ALT allele and none the REF, which the score compares with)."""
+    if not is_het(gt):
+        return None
+    alleles = {a for a in gt if a is not None}
+    nonref = alleles - {0}
+    if 0 not in alleles or len(nonref) != 1:
+        return None
+    return nonref.pop()
+
+
+def variant_info(rec, k=1):
+    """The candidate REF > ALT k (1-based ALT index). In a multi-allelic record the allele is trimmed to its minimal
+    form (shared trailing, then leading bases removed; pos moves with the leading ones); biallelic records are taken as
+    they are."""
     ref = rec.ref.upper()
-    alt = rec.alts[0].upper() if rec.alts else None
-    info = {'chrom': rec.chrom, 'pos': rec.pos, 'pos0': rec.pos - 1, 'ref': ref, 'alt': alt}
+    alt = rec.alts[k - 1].upper() if rec.alts and k <= len(rec.alts) else None
+    pos = rec.pos
     if alt is None or alt.startswith('<') or '*' in alt or '[' in alt or ']' in alt:
-        info['kind'] = None
-        return info
+        return {'chrom': rec.chrom, 'pos': pos, 'pos0': pos - 1, 'ref': ref, 'alt': alt, 'kind': None}
+    if len(rec.alts) > 1:
+        while len(ref) > 1 and len(alt) > 1 and ref[-1] == alt[-1]:
+            ref, alt = ref[:-1], alt[:-1]
+        while len(ref) > 1 and len(alt) > 1 and ref[0] == alt[0]:
+            ref, alt, pos = ref[1:], alt[1:], pos + 1
+    info = {'chrom': rec.chrom, 'pos': pos, 'pos0': pos - 1, 'ref': ref, 'alt': alt}
     info['is_snv'] = len(ref) == 1 and len(alt) == 1
     if info['is_snv']:
         info['kind'] = 'SNV'
@@ -1551,14 +1583,19 @@ def load_cnv_table(path, cells):
         sys.exit('dioscuri: --cnv-table %s not found' % path)
     out = {}
     with open(path, encoding='utf-8-sig') as f:
-        head = [h.strip().lower() for h in f.readline().rstrip('\n').split('\t')]
+        head = [h.strip().lower() for h in f.readline().rstrip('\r\n').split('\t')]
         need = ('sample', 'chrom', 'start', 'end')
         if any(n not in head for n in need):
             sys.exit('dioscuri: --cnv-table needs the columns %s (tab-separated, with header)' % ', '.join(need))
-        for line in f:
-            c = dict(zip(head, line.rstrip('\n').split('\t')))
+        for n, line in enumerate(f, 2):
+            if not line.strip():
+                continue
+            c = dict(zip(head, (x.strip() for x in line.rstrip('\r\n').split('\t'))))
             if not c.get('sample') or c['sample'] not in cells:
                 continue
+            if any(not c.get(k) for k in need):
+                sys.exit('dioscuri: --cnv-table %s line %d: no value for %s' % (path, n, ', '.join(
+                    k for k in need if not c.get(k))))
             cn = c.get('copy_number', '').strip()
             loh = c.get('loh', '').strip().lower() in ('yes', 'y', 'true', '1')
             parts = ([] if cn in ('', '2', 'NA') else ['CN%s' % cn]) + (['LOH'] if loh else [])
@@ -1583,6 +1620,14 @@ def cnv_label(cnv, cell, chrom, pos1):
     return None
 
 
+def allele_vaf(ad, k=1):
+    """AD[k] / sum(AD), or None: AD missing or a single number (header Number=1, not per allele)."""
+    if not isinstance(ad, (tuple, list)) or len(ad) <= k or ad[0] is None or ad[k] is None:
+        return None
+    total = sum(a for a in ad if a)
+    return ad[k] / total if total > 0 else None
+
+
 def score_bin(task):
     chrom, bin_start, bin_end = task
     w = CFG['max_insert']
@@ -1590,11 +1635,17 @@ def score_bin(task):
     phase_cache = {}
     results = []
     for rec in iter_bin_records(STATE['somatic'], chrom, bin_start, bin_end):
-        var = variant_info(rec)
+        variants = {}          # ALT index -> variant_info: a cell is scored for the ALT allele it carries (0/k)
         per_cell = {}
         for cell in CFG['cells']:
             call = rec.samples[cell]
-            if var['kind'] is None or not is_het(call['GT']):
+            k = het_alt_index(call['GT'])
+            if k is None:
+                continue
+            if k not in variants:
+                variants[k] = variant_info(rec, k)
+            var = variants[k]
+            if var['kind'] is None:
                 continue
             gs = ghet_sample_of(cell)
             if gs not in ghet_cache:
@@ -1604,16 +1655,13 @@ def score_bin(task):
                                      if STATE['phased'] else {})
             res = score_variant(var, cell, ghet_cache[gs], CFG['noise_by_cell'][cell], phase_cache[cell])
             res['kind'] = var['kind']
-            res['candidate'] = is_candidate(rec, call, CFG.get('known_info'))
-            res['known'] = is_known(rec, CFG.get('known_info'))
+            res['alt'] = rec.alts[k - 1]
+            res['candidate'] = is_candidate(rec, call, CFG.get('known_info'), k)
+            res['known'] = is_known(rec, CFG.get('known_info'), k)
             res['context'] = None
             if var['kind'] == 'SNV' and STATE['fasta'] is not None:
                 res['context'] = sbs96_context(STATE['fasta'], var['chrom'], var['pos0'], var['ref'], var['alt'])
-            res['vaf'] = None
-            if 'AD' in rec.format:
-                ad = call['AD']
-                if ad is not None and len(ad) > 1 and None not in ad[:2] and sum(a for a in ad if a) > 0:
-                    res['vaf'] = ad[1] / sum(a for a in ad if a)
+            res['vaf'] = allele_vaf(call['AD'], k) if 'AD' in rec.format else None
             res['cnv'] = cnv_label(CFG.get('cnv'), cell, var['chrom'], var['pos0'] + 1)
             per_cell[cell] = res
         results.append(((rec.pos, rec.ref, rec.alts), per_cell))
@@ -2051,7 +2099,7 @@ def write_outputs(cfg, bins, eps_res, pair_rows):
                 sys.exit('dioscuri: internal error, record order mismatch at %s:%d' % (chrom, rec.pos))
             n_in += 1
             for cell, res in per_cell.items():
-                alt = rec.alts[0] if rec.alts else '.'
+                alt = res.get('alt') or '.'      # the ALT allele scored in this cell
                 if res['DS'] is not None:
                     if vcf_out:
                         call = rec.samples[cell]
@@ -3371,6 +3419,9 @@ def main(argv=None):
             sys.exit('dioscuri: signatures file %s not found' % args.signatures)
         signatures = load_signatures(args.signatures, args.signatures_exclude)
     cnv = load_cnv_table(args.cnv_table, cells) if args.cnv_table else {}
+    if (args.signatures or args.signature_check) and not args.reference:
+        sys.stderr.write('dioscuri: warning: --signatures and --signature-check need --reference (sequence context): '
+                         'the signature pages and the signature check are left out of the QC report.\n')
     if args.artefact_prior == 'context' and not args.reference:
         sys.stderr.write('dioscuri: warning: --artefact-prior context needs --reference (sequence context): the single '
                          'prior is used.\n')
