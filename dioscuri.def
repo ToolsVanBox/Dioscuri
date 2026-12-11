@@ -1,4 +1,4 @@
-# Singularity / Apptainer build of the Dioscuri 1.1.1 image, the same steps as the Dockerfile (keep the two in step).
+# Singularity / Apptainer build of the Dioscuri 1.1.2 image, the same steps as the Dockerfile (keep the two in step).
 # From this folder:  singularity build --fakeroot <name>.img dioscuri.def
 Bootstrap: docker
 From: python:3.12-slim

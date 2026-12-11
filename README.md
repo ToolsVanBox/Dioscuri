@@ -117,7 +117,8 @@ fitted artefact model, supported falls back to DS >= `--qc-ds-high` (10).
 mutation that arose later sits on part of its haplotype's copies and looks like an artefact. With a table of altered
 regions per cell (TSV: `sample, chrom, start, end[, copy_number, loh]`), candidates there are left out of the
 artefact-model fit and of the FDR threshold, and flagged (VCF `DSR`, TXT `cnv`); their class is reported but less
-reliable. Cells without changes need no rows (e.g. healthy B cells).
+reliable. Cells without changes need no rows (e.g. healthy B cells). Numbers may be written as floats (`2.0`,
+`1e+05`); a copy number equal to 2 without LOH is copy-neutral.
 
 > **If a cell has copy-number changes or LOH, give them.** Without the table those candidates enter the artefact model
 > as if they were artefact-like, which raises the learned artefact prior for the whole cell, tightens its FDR threshold
@@ -214,6 +215,8 @@ In a multi-allelic record a cell is scored for the ALT allele it carries (GT 0/k
 with two ALT alleles (e.g. 1/2) are not scored. An insertion read counts as ALT only if every inserted base has at
 least `--min-bq`; a read with an insertion and a deletion side by side counts as another allele.
 gHets are biallelic SNVs, heterozygous in the gHet sample.
+Every BAM and VCF needs an index (Dioscuri stops otherwise). The somatic VCF must not already carry Dioscuri's
+FORMAT fields (DS, DSC, DSR, ...; e.g. an earlier `.dioscuri.vcf`): remove them first with `bcftools annotate -x`.
 
 ## Outputs
 
@@ -267,8 +270,8 @@ FDR threshold; classes and the copy-number table on the fixtures. Batch report: 
 ## Container
 
 ```
-docker build -t dioscuri:1.1.1 .
-docker run --rm dioscuri:1.1.1 python /dioscuri/dioscuri.py --version
+docker build -t dioscuri:1.1.2 .
+docker run --rm dioscuri:1.1.2 python /dioscuri/dioscuri.py --version
 ```
 
 The image has no ENTRYPOINT (needed for Nextflow with Docker / Google Batch).

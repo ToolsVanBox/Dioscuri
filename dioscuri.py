@@ -36,7 +36,7 @@ from array import array
 
 import pysam
 
-__version__ = '1.1.1'
+__version__ = '1.1.2'
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Constants
@@ -241,6 +241,12 @@ def parse_args(argv=None):
         p.error('--signature-check needs at least two comma-separated column names and --signatures')
     if not 0 < args.epsilon_fixed < 0.5:
         p.error('--epsilon-fixed must be between 0 and 0.5')
+    if not 0 < args.epsilon_min <= args.epsilon_max < 0.5:
+        p.error('--epsilon-min and --epsilon-max must satisfy 0 < min <= max < 0.5')
+    if args.epsilon_min_pairs < 1:
+        p.error('--epsilon-min-pairs must be positive')
+    if args.burden_blocks < 1 or args.burden_block_size < 1 or not 1 <= args.burden_min_c <= args.burden_max_c:
+        p.error('--burden-blocks and --burden-block-size must be positive, 1 <= --burden-min-c <= --burden-max-c')
     if args.threads < 1 or args.bin_size < 1 or args.epsilon_stride < 1:
         p.error('--threads, --bin-size and --epsilon-stride must be positive')
     if args.ghet_qc_min_pairs < 1 or not 0 < args.ghet_qc_bad_share <= 1 or not 0 <= args.ghet_qc_pair_discordance < 1:
@@ -547,11 +553,9 @@ def fetch_fragments(cell, chrom, start0, end0):
     """Reads overlapping [start0, end0) that pass the filters, grouped by read name: {qname: [ReadView, ...]}."""
     frags = collections.defaultdict(list)
     for bam in STATE['bams'][cell]:
-        try:
-            it = bam.fetch(chrom, max(0, start0), max(1, end0))
-        except ValueError:
+        if bam.get_tid(chrom) < 0:          # contig not in this BAM (a missing index is caught at startup)
             continue
-        for read in it:
+        for read in bam.fetch(chrom, max(0, start0), max(1, end0)):
             if read_ok(read, CFG):
                 frags[read.query_name].append(ReadView(read))
     return frags
@@ -607,13 +611,9 @@ def phased_genotypes(cell, chrom, start0, end0):
     out = {}
     for vf in STATE['phased']:
         sample = ghet_sample_of(cell) if ghet_sample_of(cell) in vf.header.samples else cell
-        if sample not in vf.header.samples:
+        if sample not in vf.header.samples or chrom not in vf.index:     # e.g. one file per chromosome
             continue
-        try:
-            it = vf.fetch(chrom, max(0, start0), min(end0, MAX_POS))
-        except ValueError:
-            continue
-        for rec in it:
+        for rec in vf.fetch(chrom, max(0, start0), min(end0, MAX_POS)):
             if rec.alts is None or len(rec.alts) != 1 or len(rec.ref) != 1 or len(rec.alts[0]) != 1:
                 continue
             call = rec.samples[sample]
@@ -1247,7 +1247,9 @@ def apply_classes(rows, models, cfg):
                 else:
                     r[ckey] = 'supported' if r['DS'] >= cfg['qc_ds_high'] else 'intermediate'
         # the fit in use (context only where it exists)
-        use = 'context' if selected == 'context' and (kind != 'SNV' or model.get('context')) else 'single'
+        # (indels: the context fit is the single fit, so it exists where the model has a prior)
+        has_ctx = model.get('context') if kind == 'SNV' else 'prior' in model
+        use = 'context' if selected == 'context' and has_ctx else 'single'
         if model:
             model['prior_used'] = use
             for k in ('fdr_threshold', 'n_supported', 'expected_fdr'):
@@ -1596,17 +1598,36 @@ def load_cnv_table(path, cells):
             if any(not c.get(k) for k in need):
                 sys.exit('dioscuri: --cnv-table %s line %d: no value for %s' % (path, n, ', '.join(
                     k for k in need if not c.get(k))))
-            cn = c.get('copy_number', '').strip()
-            loh = c.get('loh', '').strip().lower() in ('yes', 'y', 'true', '1')
-            parts = ([] if cn in ('', '2', 'NA') else ['CN%s' % cn]) + (['LOH'] if loh else [])
+            cn = c.get('copy_number', '')
+            if cn.upper() in ('', 'NA', 'NAN', '.'):
+                cn = None
+            else:
+                try:
+                    cn = float(cn)
+                except ValueError:
+                    sys.exit('dioscuri: --cnv-table %s line %d: copy_number %r is not a number' % (path, n, cn))
+            loh = c.get('loh', '').lower() in ('yes', 'y', 'true', '1')
+            parts = ([] if cn is None or cn == 2 else ['CN%g' % cn]) + (['LOH'] if loh else [])
             if not parts and 'copy_number' in head:
                 continue
             label = ','.join(parts) or 'altered'
-            out.setdefault(c['sample'], {}).setdefault(c['chrom'], []).append((int(c['start']), int(c['end']), label))
+            start, end = (cnv_position(c[k], path, n, k) for k in ('start', 'end'))
+            out.setdefault(c['sample'], {}).setdefault(c['chrom'], []).append((start, end, label))
     for chroms in out.values():
         for v in chroms.values():
             v.sort()
     return out
+
+
+def cnv_position(text, path, n, name):
+    """A start / end of the --cnv-table: a whole number, also written as a float (100000.0, 1e+05)."""
+    try:
+        x = float(text)
+    except ValueError:
+        x = float('nan')
+    if not (x == x and x == int(x)):
+        sys.exit('dioscuri: --cnv-table %s line %d: %s %r is not a whole number' % (path, n, name, text))
+    return int(x)
 
 
 def cnv_label(cnv, cell, chrom, pos1):
@@ -2290,6 +2311,8 @@ def qc_metrics(cfg, cell, rows, eps):
     m['dioscuri_version'] = __version__
     nz = eps['noise']
     m['noise_model'] = nz['model']
+    m['noise_model_requested'] = cfg['noise_model']
+    m['artefact_model_enabled'] = 'yes' if cfg.get('artefact_model') else 'no'
     m['epsilon'] = nz['eps']
     m['epsilon_status'] = nz['status']
     m['noise_q'] = nz['q'] if nz['model'] == 'mixture' else float('nan')
@@ -3013,38 +3036,45 @@ def qc_page_profiles(pdf, plt, cfg, cell, ps):
     plt.close(fig)
 
 
+SIGNATURES_PER_PAGE = 10
+
+
 def qc_page_signatures(pdf, plt, cfg, cell, ps):
+    """Reference signatures and their cosine with each class; SIGNATURES_PER_PAGE signatures per page."""
     sigs = ps['signatures']
-    fig = plt.figure(figsize=(11.69, 8.27))
-    _qc_title(fig, cell, 'Dioscuri classes vs reference signatures',
-              '%s; same y-axis in every panel.' % os.path.basename(cfg['signatures_path']))
-    ncol = 2
-    nrow = (len(sigs) + 1) // 2
+    pages = [sigs[i:i + SIGNATURES_PER_PAGE] for i in range(0, len(sigs), SIGNATURES_PER_PAGE)] or [[]]
     ymax = max((max(s) for _, s, _, _ in sigs), default=0.1) * 1.1
-    h = 0.48 / max(nrow, 1)
-    for i, (name, sig, _, _) in enumerate(sigs):
-        ax = fig.add_axes([0.06 + (i % ncol) * 0.46, 0.84 - (i // ncol + 1) * h, 0.42, h * 0.72])
-        ax.bar(range(96), sig, color=[TYPE_COLOURS[j // 16] for j in range(96)], width=0.8)
-        ax.set_xlim(-0.6, 95.6)
-        ax.set_ylim(0, ymax)
-        ax.set_xticks([])
-        ax.set_title(name, fontsize=8, loc='left', color=QC_INK)
-        _qc_style(ax)
-    classes = list(PROFILE_CLASSES)
-    y = 0.3
-    head = ['signature'] + ['%s (%d)' % (c.replace('all candidates', 'all'), ps['n'][c]) for c in classes] + \
-           ['artefact share of unscored', 'fit cosine']
-    xs = [0.06, 0.22, 0.34, 0.46, 0.58, 0.7, 0.86]
-    for x, t in zip(xs, head):
-        fig.text(x, y, t, fontsize=7.8, weight='bold', color=QC_INK2)
-    for i, (name, _, cos, (w, fit)) in enumerate(sigs):
-        vals = [name[:22]] + [fmt(cos[c], 3) for c in classes] + [fmt(w, 3), fmt(fit, 3)]
-        for x, t in zip(xs, vals):
-            fig.text(x, y - 0.025 * (i + 1), t, fontsize=7.8, color=QC_INK)
-    _qc_footer(fig, 'Cosine similarity of each Dioscuri class with each signature. Artefact share of unscored: '
-                    'least-squares w with unscored ~ w x signature + (1 - w) x supported (indicative).')
-    pdf.savefig(fig)
-    plt.close(fig)
+    for page_no, chunk in enumerate(pages, 1):
+        fig = plt.figure(figsize=(11.69, 8.27))
+        _qc_title(fig, cell, 'Dioscuri classes vs reference signatures' +
+                  (' (%d/%d)' % (page_no, len(pages)) if len(pages) > 1 else ''),
+                  '%s; same y-axis in every panel.' % os.path.basename(cfg['signatures_path']))
+        ncol = 2
+        nrow = (len(chunk) + 1) // 2
+        h = 0.48 / max(nrow, 1)
+        for i, (name, sig, _, _) in enumerate(chunk):
+            ax = fig.add_axes([0.06 + (i % ncol) * 0.46, 0.84 - (i // ncol + 1) * h, 0.42, h * 0.72])
+            ax.bar(range(96), sig, color=[TYPE_COLOURS[j // 16] for j in range(96)], width=0.8)
+            ax.set_xlim(-0.6, 95.6)
+            ax.set_ylim(0, ymax)
+            ax.set_xticks([])
+            ax.set_title(name, fontsize=8, loc='left', color=QC_INK)
+            _qc_style(ax)
+        classes = list(PROFILE_CLASSES)
+        y = 0.3
+        head = ['signature'] + ['%s (%d)' % (c.replace('all candidates', 'all'), ps['n'][c]) for c in classes] + \
+               ['artefact share of unscored', 'fit cosine']
+        xs = [0.06, 0.22, 0.34, 0.46, 0.58, 0.7, 0.86]
+        for x, t in zip(xs, head):
+            fig.text(x, y, t, fontsize=7.8, weight='bold', color=QC_INK2)
+        for i, (name, _, cos, (w, fit)) in enumerate(chunk):
+            vals = [name[:22]] + [fmt(cos[c], 3) for c in classes] + [fmt(w, 3), fmt(fit, 3)]
+            for x, t in zip(xs, vals):
+                fig.text(x, y - 0.025 * (i + 1), t, fontsize=7.8, color=QC_INK)
+        _qc_footer(fig, 'Cosine similarity of each Dioscuri class with each signature. Artefact share of unscored: '
+                        'least-squares w with unscored ~ w x signature + (1 - w) x supported (indicative).')
+        pdf.savefig(fig)
+        plt.close(fig)
 
 
 POSTERIOR_BANDS = ((0.0, 0.2), (0.2, 0.5), (0.5, 0.9), (0.9, 0.99), (0.99, 1.0001))
@@ -3390,11 +3420,40 @@ def write_qc_pdf(cfg, metrics, qc_rows, pair_rows, eps_res, burden=None):
 # ---------------------------------------------------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------------------------------------------------
+OUTPUT_FORMATS = ('DS', 'DSC', 'DSR', 'DSN', 'DSB', 'DSF', 'DSD', 'DSP', 'DSPS', 'DSCS', 'DSPX', 'DSCX')
+
+
+def check_indexes(args, sm, cells):
+    """Stop if a BAM or VCF has no index: every fetch would fail and the run would end with nothing scored."""
+    missing = []
+    for path in sorted({p for cell in cells for p in sm[cell]}):
+        with pysam.AlignmentFile(path) as bam:
+            if not bam.has_index():
+                missing.append(path)
+    for path in [args.germline, args.somatic] + list(args.phased_vcf or []):
+        with pysam.VariantFile(path) as vf:
+            if vf.index is None:
+                missing.append(path)
+    if missing:
+        sys.exit('dioscuri: no index (.bai / .crai / .csi / .tbi) for: %s' % ', '.join(missing))
+
+
+def check_output_fields(somatic, path):
+    """Stop if the somatic VCF already has Dioscuri's FORMAT fields: values of cells or candidates not scored in this
+    run would be kept (e.g. classes of an earlier run), and another definition of DS (e.g. a dosage) would clash."""
+    present = [f for f in OUTPUT_FORMATS if f in somatic.header.formats]
+    if present:
+        sys.exit('dioscuri: %s already has FORMAT %s (an earlier Dioscuri run or another tool). Remove them first, e.g.\n'
+                 '    bcftools annotate -x %s %s -Oz -o clean.vcf.gz && tabix -p vcf clean.vcf.gz'
+                 % (path, ', '.join(present), ','.join('FORMAT/' + f for f in present), path))
+
+
 def main(argv=None):
     args = parse_args(argv)
     sm = bam_samples(args.bam)
     somatic = pysam.VariantFile(args.somatic)
     germline = pysam.VariantFile(args.germline)
+    check_output_fields(somatic, args.somatic)
     vcf_samples = list(somatic.header.samples)
     if args.sample:
         for s in args.sample:
@@ -3440,6 +3499,7 @@ def main(argv=None):
     for path in args.phased_vcf or []:
         if not os.path.exists(path):
             sys.exit('dioscuri: phased VCF %s not found' % path)
+    check_indexes(args, sm, cells)
 
     bam_contigs = set()
     with pysam.AlignmentFile(sm[cells[0]][0], 'rb') as bam:

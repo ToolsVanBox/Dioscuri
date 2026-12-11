@@ -112,6 +112,8 @@ def read_metadata(path, column):
     scol = next((k for k in keys if k.lower() == 'sample'), None)
     if scol is None:
         sys.exit('dioscuri_batch: no sample column in %s' % path)
+    if column and column not in keys:
+        sys.exit('dioscuri_batch: no column %s in %s (columns: %s)' % (column, path, ', '.join(keys)))
     gcol = column or next((k for k in ('group', 'Group', 'Cell-type', 'cell_type', 'Timepoint') if k in keys), None)
     bcol = next((k for k in keys if k.lower() == 'batch'), None)
     return {r[scol]: (r.get(gcol, '') or 'NA' if gcol else 'all', r.get(bcol, '') if bcol else '') for r in rows}, gcol
@@ -141,14 +143,15 @@ def flags_for(m, d):
     out = []
     if d.get('purity_admixture', 0) >= dioscuri.ADMIXTURE_WARN:
         out.append('ADMIX')
-    if not str(m.get('epsilon_status', 'mixture')).startswith('mixture') and m.get('noise_model') == 'mixture':
+    # the noise mixture was requested but not fitted (qc.tsv before 1.1.2: noise_model_requested missing, no flag)
+    if not str(m.get('epsilon_status', 'mixture')).startswith('mixture') and m.get('noise_model_requested') == 'mixture':
         out.append('NOISE')
     if d.get('ghet_phase_pairs_compared', 0) > 0 and d.get('ghet_phase_agreement', 1) < 0.95:
         out.append('PHASE')
     if d.get('ghet_pairs_usable', 0) > 0 and d.get('ghets_qc_flagged', 0) > 0.05 * d['ghet_pairs_usable']:
         out.append('GHETQC')
-    if m.get('artefact_model_SNV_status', 'fitted') != 'fitted':
-        out.append('MODEL')
+    if m.get('artefact_model_enabled', 'yes') == 'yes' and m.get('artefact_model_SNV_status', 'fitted') != 'fitted':
+        out.append('MODEL')         # not when the model was turned off (--no-artefact-model, --legacy-scoring, ...)
     if d.get('SNV_scored', 1) == 0:
         out.append('NOSCORE')
     if d.get('profile_cosine_supported_contradicted', 0) > dioscuri.SUPPORTED_ARTEFACT_COSINE:
@@ -156,14 +159,16 @@ def flags_for(m, d):
     return out
 
 
-def build(cells, meta):
+def build(cells, meta, grouped=None):
+    """grouped: the metadata has a group column (default: any metadata); without groups the biological metrics
+    (which differ between cell types) are not outlier-tested."""
     names = sorted(cells, key=lambda c: (meta.get(c, ('NA', ''))[0], c))
     data = {c: derive(cells[c]) for c in names}
     groups = {c: meta.get(c, ('all' if not meta else 'NA', ''))[0] for c in names}
     flags = {c: flags_for(cells[c], data[c]) for c in names}
     outl = {c: [] for c in names}
     gnames = sorted(set(groups.values()))
-    grouped = bool(meta)
+    grouped = bool(meta) if grouped is None else grouped
     for key, label in OUTLIER_METRICS:
         biological = (key, label) in BIOLOGICAL_OUTLIER_METRICS
         for g in gnames:
@@ -425,7 +430,7 @@ def main(argv=None):
     missing = [c for c in cells if meta and c not in meta]
     if missing:
         sys.stderr.write('dioscuri_batch: not in the metadata (group NA): %s\n' % ', '.join(sorted(missing)))
-    names, data, groups, flags, outl = build(cells, meta)
+    names, data, groups, flags, outl = build(cells, meta, grouped=gcol is not None)
     write_tsv(a.output, names, cells, data, groups, flags, outl, meta)
     if not a.no_pdf:
         import matplotlib

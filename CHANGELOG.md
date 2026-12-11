@@ -2,6 +2,32 @@
 
 The changes from Walker 2.2.0, as tables (bugs, method), are in `docs/CHANGES.md`. This file is the development log.
 
+## Dioscuri 1.1.2 (2026-12-11)
+
+Bug fixes from the ultrareview of 1.1.1 (`audit/Dioscuri/ultrareview-rv1-dioscuri.md`, all ten findings).
+- **Missing index**: Dioscuri stops at startup if a BAM, the germline / somatic VCF or a `--phased-vcf` has no index
+  (was: every fetch failed silently, nothing was scored, exit 0). Contigs absent from a BAM or phased VCF are skipped
+  explicitly instead of by catching every `ValueError`.
+- **Dioscuri FORMAT fields already in the somatic VCF** (DS, DSC, DSR, ...; e.g. an earlier `.dioscuri.vcf`): Dioscuri
+  stops with the `bcftools annotate -x` command that removes them (was: values of cells or candidates not scored in
+  this run were kept, e.g. old classes and regions; another DS definition could clash).
+- **Indel classes without an artefact model** (fewer than `--artefact-model-min-candidates` SNVs, or the model turned
+  off): indels get classes from the DS thresholds, as SNVs do (was: class NA for every indel not contradicted, with the
+  default `--artefact-prior context`).
+- **`--cnv-table` numbers**: copy_number read as a number (`2.0` is copy-neutral, was flagged as `CN2.0`; labels `CN3`,
+  `CN1.98`); start / end may be written as whole-number floats (`100000.0`, `1e+05`); other values stop the run with
+  the line number. PTATO's `ptato_cnv.py` writes integers and was not affected.
+- **Batch report**: NOISE flag fires when the noise mixture was requested but not fitted (qc.tsv
+  `noise_model_requested`; it could never fire); no MODEL flag when the artefact model was turned off on purpose (qc.tsv
+  `artefact_model_enabled`); biological metrics are outlier-tested only within groups when the metadata has a group
+  column (was: across the whole batch when it had none); `--group-column` naming a missing column stops.
+- QC PDF: the signatures page is split into pages of 10 (rows beyond about 11 ran off the page).
+- `--epsilon-min`, `--epsilon-max`, `--epsilon-min-pairs` and the burden size options are range-checked (were late
+  crashes).
+- Test `test_legacy_matches_2_2_0` skips when the `v2.2.0` tag is not in the repository.
+- Results: unchanged, except indel classes in cells without an artefact model. Checked: tests (64, 9 new); TXT and VCF
+  identical to 1.1.1 on the fixtures (default, `--reference`, phased with `--min-bq 30`).
+
 ## Dioscuri 1.1.1 (2026-12-10)
 
 Bug fixes from the code review of 1.1.0 (`audit/Dioscuri/dioscuri_code_review.md`, findings A-D and F; B only in

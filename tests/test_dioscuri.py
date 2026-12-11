@@ -426,6 +426,64 @@ class TestInputs(unittest.TestCase):
             self.assertEqual(dioscuri.somatic_class(rv, var, 20), (dioscuri.S_OTHER, 40), cigar)
 
 
+    def test_cnv_table_numbers(self):
+        path = os.path.join(self.tmp, 'cnv.tsv')
+        with open(path, 'w') as f:
+            f.write('sample\tchrom\tstart\tend\tcopy_number\tloh\n'
+                    'CELL\t1\t1e+05\t200000.0\t2.0\tno\n'          # copy-neutral, floats: ignored
+                    'CELL\t1\t300000.0\t4e5\t3.0\tno\n'
+                    'CELL\t1\t500000\t600000\t1.98\tno\n'
+                    'CELL\t2\t10\t20\t2.0\tyes\n'
+                    'CELL\t3\t10\t20\tNA\tno\n')
+        cnv = dioscuri.load_cnv_table(path, ['CELL'])
+        self.assertEqual(cnv, {'CELL': {'1': [(300000, 400000, 'CN3'), (500000, 600000, 'CN1.98')],
+                                        '2': [(10, 20, 'LOH')]}})
+        for row, msg in (('CELL\t1\t10.5\t20\t3\tno\n', 'start'), ('CELL\t1\t10\t20\tthree\tno\n', 'copy_number')):
+            with open(path, 'w') as f:
+                f.write('sample\tchrom\tstart\tend\tcopy_number\tloh\n' + row)
+            with self.assertRaises(SystemExit) as e:
+                dioscuri.load_cnv_table(path, ['CELL'])
+            self.assertIn('line 2: %s' % msg, str(e.exception))
+
+    def test_indel_class_without_artefact_model(self):
+        """No artefact model (e.g. < 50 SNV candidates): indels get classes from the DS thresholds, as SNVs do."""
+        cfg = {'artefact_fraction': 0.5, 'artefact_prior': 'context', 'max_fdr': 0.1, 'max_call_p': 0.5,
+               'qc_ds_low': 1.0, 'qc_ds_high': 10.0}
+        rows = [('1', i, {'kind': kind, 'DS': ds, 'candidate': True, 'block_counts': []})
+                for i, (kind, ds) in enumerate((('SNV', 20.0), ('SNV', 5.0), ('indel', 20.0), ('indel', 5.0),
+                                                ('indel', 0.5), ('indel', None)))]
+        dioscuri.apply_artefact_model(rows, {}, {}, cfg)
+        self.assertEqual([r['class'] for _, _, r in rows],
+                         ['supported', 'intermediate', 'supported', 'intermediate', 'contradicted', None])
+
+    def test_option_ranges(self):
+        req = ['-g', 'g.vcf.gz', '-s', 's.vcf.gz', '-b', 'c.bam', '-o', 'out']
+        for bad in (['--epsilon-min', '0'], ['--epsilon-min', '0.3', '--epsilon-max', '0.2'], ['--epsilon-max', '0.5'],
+                    ['--epsilon-min-pairs', '0'], ['--burden-blocks', '0'], ['--burden-block-size', '0'],
+                    ['--burden-min-c', '0'], ['--burden-min-c', '40', '--burden-max-c', '30']):
+            with self.assertRaises(SystemExit, msg=bad), open(os.devnull, 'w') as null:
+                stderr, sys.stderr = sys.stderr, null
+                try:
+                    dioscuri.parse_args(req + bad)
+                finally:
+                    sys.stderr = stderr
+        dioscuri.parse_args(req + ['--epsilon-min', '0.001', '--epsilon-max', '0.001'])
+
+    @unittest.skipUnless(HAVE_MPL, 'matplotlib not installed')
+    def test_signature_pages(self):
+        import matplotlib
+        matplotlib.use('Agg')
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_pdf import PdfPages
+        classes = list(dioscuri.PROFILE_CLASSES)
+        ps = {'n': {c: 10 for c in classes},
+              'signatures': [('SIG%d' % i, [1 / 96] * 96, {c: 0.5 for c in classes}, (0.1, 0.9)) for i in range(23)]}
+        path = os.path.join(self.tmp, 'sig.pdf')
+        with PdfPages(path) as pdf:
+            dioscuri.qc_page_signatures(pdf, plt, {'signatures_path': 'sigs.tsv'}, 'CELL', ps)
+            self.assertEqual(pdf.get_pagecount(), 3)        # 10 + 10 + 3
+
+
 @unittest.skipUnless(HAVE_TOOLS, 'samtools/bgzip/tabix not found')
 class TestFixtures(unittest.TestCase):
     @classmethod
@@ -828,6 +886,52 @@ class TestFixtures(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('--signatures and --signature-check need --reference', p.stderr)
 
+    def run_fail(self, name, *args):
+        out = os.path.join(self.tmp, name)
+        os.makedirs(out, exist_ok=True)
+        cmd = [sys.executable, DIOSCURI, '-o', os.path.join(out, 'CELL'), '-f', 'txt'] + TEST_OPTS + list(args)
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        return p.stderr
+
+    def test_missing_index_stops(self):
+        d = os.path.join(self.tmp, 'noindex')
+        os.makedirs(d, exist_ok=True)
+        bam = os.path.join(d, 'cell.bam')
+        shutil.copy(os.path.join(self.fx, 'cell.bam'), bam)
+        phased = os.path.join(d, 'phased.vcf.gz')
+        shutil.copy(os.path.join(self.fx, 'phased.vcf.gz'), phased)
+        g, s = os.path.join(self.fx, 'germline.vcf.gz'), os.path.join(self.fx, 'somatic.vcf.gz')
+        err = self.run_fail('noindex_bam', '-g', g, '-s', s, '-b', bam)
+        self.assertIn('no index', err)
+        self.assertIn(bam, err)
+        err = self.run_fail('noindex_phased', '-g', g, '-s', s, '-b', os.path.join(self.fx, 'cell.bam'),
+                            '--phased-vcf', phased)
+        self.assertIn('no index', err)
+        self.assertIn(phased, err)
+
+    def test_existing_output_fields_stop(self):
+        import gzip
+        path = os.path.join(self.tmp, 'with_ds.vcf')
+        with gzip.open(os.path.join(self.fx, 'somatic.vcf.gz'), 'rt') as f, open(path, 'w') as o:
+            for line in f:
+                if line.startswith('#CHROM'):
+                    o.write('##FORMAT=<ID=DSC,Number=1,Type=String,Description="old class">\n')
+                o.write(line)
+        subprocess.run(['bgzip', '-f', path], check=True)
+        subprocess.run(['tabix', '-f', '-p', 'vcf', path + '.gz'], check=True)
+        err = self.run_fail('with_ds', '-g', os.path.join(self.fx, 'germline.vcf.gz'), '-s', path + '.gz',
+                            '-b', os.path.join(self.fx, 'cell.bam'))
+        self.assertIn('already has FORMAT DSC', err)
+        self.assertIn('bcftools annotate -x FORMAT/DSC', err)
+
+    def test_output_fields_listed(self):
+        """OUTPUT_FORMATS (checked on the input) = the FORMAT fields Dioscuri defines."""
+        import pysam
+        h = pysam.VariantHeader()
+        dioscuri.add_header_lines(h, {'argv': [], 'cells': [], 'max_fdr': 0.1}, {})
+        self.assertEqual(set(h.formats), set(dioscuri.OUTPUT_FORMATS))
+
     def contig(self):
         with open(os.path.join(self.fx, 'ref.fa')) as f:
             return f.readline()[1:].split()[0]
@@ -848,8 +952,10 @@ class TestFixtures(unittest.TestCase):
                                   '0', '--include-improper-pairs', '--bin-size', '10000000')
         old = os.path.join(self.tmp, 'v2_2_0')
         os.makedirs(old, exist_ok=True)
-        src = subprocess.run(['git', '-C', ROOT, 'show', 'v2.2.0:walker.py'], capture_output=True, text=True,
-                             check=True).stdout
+        got = subprocess.run(['git', '-C', ROOT, 'show', 'v2.2.0:walker.py'], capture_output=True, text=True)
+        if got.returncode != 0:
+            self.skipTest('Walker 2.2.0 (git tag v2.2.0, walker.py) not in this repository')
+        src = got.stdout
         # Harness changes only: unused imports removed (matplotlib/pandas/sklearn/numpy are not used by 2.2.0), fork start
         # method (2.2.0 passes open readers to its processes), dbNSFP header fix-up skipped and the WS header
         # entry given PyVCF3's extra type_code field (below)
@@ -942,6 +1048,35 @@ class TestBatchReport(unittest.TestCase):
         self.assertEqual(rows['C00']['batch'], '1')
         with open(prefix + '.dioscuri.batch.metrics.tsv') as f:
             self.assertEqual(sum(1 for _ in f) - 1, 8 * 24)
+
+    def test_noise_and_model_flags(self):
+        base = {'epsilon_status': 'single epsilon (120 pairs after gHet QC < 200)', 'noise_model': 'single',
+                'artefact_model_SNV_status': 'not fitted'}
+        for extra, noise, model in (({'noise_model_requested': 'mixture', 'artefact_model_enabled': 'yes'}, True, True),
+                                    ({'noise_model_requested': 'single', 'artefact_model_enabled': 'no'}, False, False),
+                                    ({}, False, True)):                          # qc.tsv before 1.1.2
+            m = dict(base, **extra)
+            f = self.mod.flags_for(m, self.mod.derive(m))
+            self.assertEqual(('NOISE' in f, 'MODEL' in f), (noise, model), extra)
+
+    def test_metadata_without_group_column(self):
+        """Biological metrics are not outlier-tested across a batch without groups."""
+        with open(self.paths[6]) as f:
+            text = f.read().replace('\tSNV_supported\t760\n', '\tSNV_supported\t5000\n')
+        with open(self.paths[6], 'w') as f:
+            f.write(text)
+        meta = os.path.join(self.tmp, 'nogroup.csv')
+        with open(meta, 'w') as f:
+            f.write('Sample,Batch\n' + ''.join('C%02d,1\n' % i for i in range(8)))
+        prefix = os.path.join(self.tmp, 'ng')
+        self.mod.main(['-q'] + self.paths + ['--metadata', meta, '-o', prefix, '--no-pdf'])
+        self.assertNotIn('supported SNVs', self.read(prefix)['C06']['outliers'])
+        prefix = os.path.join(self.tmp, 'g')
+        self.mod.main(['-q'] + self.paths + ['--metadata', self.meta, '-o', prefix, '--no-pdf'])
+        self.assertIn('supported SNVs', self.read(prefix)['C06']['outliers'])      # with groups: tested
+        with self.assertRaises(SystemExit):
+            self.mod.main(['-q'] + self.paths + ['--metadata', meta, '--group-column', 'Tissue', '-o', prefix,
+                           '--no-pdf'])
 
     def test_dir_and_no_metadata(self):
         prefix = os.path.join(self.tmp, 'd')
