@@ -128,3 +128,7 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# OS files and local source bundles
+.DS_Store
+dioscuri-*.tar
